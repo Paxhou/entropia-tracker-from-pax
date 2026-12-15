@@ -4085,7 +4085,7 @@ def ripcraze_download(planet):
 
 # ----------------------------------------------------------------- Sprache (Deutsch / English)
 APP_NAME = "Entropia Tracker from Pax"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 GITHUB_REPO = "Paxhou/entropia-tracker-from-pax"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
