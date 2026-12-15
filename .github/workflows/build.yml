@@ -1,0 +1,43 @@
+name: Build exe
+
+on:
+  push:
+    branches: [main]
+    paths: ["entropia_tracker.py"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install PyInstaller
+        run: python -m pip install pyinstaller
+      - name: Read version
+        id: v
+        shell: python
+        run: |
+          import os, re
+          src = open("entropia_tracker.py", encoding="utf-8").read()
+          v = re.search(r'APP_VERSION = "([^"]+)"', src).group(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"version={v}\n")
+      - name: Build
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name "Entropia Tracker from Pax" entropia_tracker.py
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          name: Entropia Tracker from Pax v${{ steps.v.outputs.version }}
+          files: dist/Entropia Tracker from Pax.exe
+          make_latest: true
+          body: |
+            Download "Entropia.Tracker.from.Pax.exe" below -> start it, pick language (Deutsch/English), enter avatar name in settings.
+            Windows SmartScreen may warn on first start: "More info" -> "Run anyway".
+            Not an official MindArk tool. Reads only chat.log and the screen.
