@@ -2917,9 +2917,63 @@ def mine_load(session=None, with_pos_only=False):
         f"SELECT * FROM mining_claims {w + (' AND' if w else 'WHERE')} hidden=0 ORDER BY id", a)]
     con.close()
     if with_pos_only:
-        drops = [d for d in drops if d["x"] is not None]
-        claims = [c for c in claims if c["x"] is not None]
+        drops = [d for d in drops if d["x"] is not None and d.get("planet") != INSTANCE_ZONE]
+        claims = [c for c in claims if c["x"] is not None and c.get("planet") != INSTANCE_ZONE]
     return drops, claims
+
+
+def mining_hotspots(drops, claims, cell=300, min_drops=3):
+    """Gebiete (Raster) nach Ertrag: Drops, Treffer, TT pro Drop, Top-Ressource."""
+    cells = {}
+    dcell = {}
+    for d in drops:
+        if d.get("x") is None or d.get("planet") == INSTANCE_ZONE:
+            continue
+        k = (int(d["x"] // cell), int(d["y"] // cell))
+        c = cells.setdefault(k, {"drops": 0, "claims": 0, "tt": 0.0, "res": Counter(), "xs": [], "ys": []})
+        c["drops"] += 1
+        c["xs"].append(d["x"])
+        c["ys"].append(d["y"])
+        dcell[d["id"]] = k
+    for cl in claims:
+        k = dcell.get(cl.get("drop_id"))
+        if k is None and cl.get("x") is not None and cl.get("planet") != INSTANCE_ZONE:
+            k = (int(cl["x"] // cell), int(cl["y"] // cell))
+        if k not in cells:
+            continue
+        c = cells[k]
+        c["claims"] += 1
+        c["tt"] += cl.get("tt") or 0.0
+        c["res"][cl.get("resource") or "?"] += cl.get("tt") or 0.0
+    out = []
+    for k, c in cells.items():
+        if c["drops"] < min_drops:
+            continue
+        top = c["res"].most_common(1)
+        out.append({"x": sum(c["xs"]) / len(c["xs"]), "y": sum(c["ys"]) / len(c["ys"]), "drops": c["drops"],
+                    "claims": c["claims"], "hit": c["claims"] / c["drops"] * 100, "tt": c["tt"],
+                    "tt_drop": c["tt"] / c["drops"], "avg_claim": c["tt"] / c["claims"] if c["claims"] else 0.0,
+                    "top": top[0][0] if top else "–"})
+    out.sort(key=lambda r: -r["tt_drop"])
+    return out
+
+
+def mining_runs():
+    """Alle gespeicherten Mining-Sessions (ohne Abschnitte) mit Kennzahlen."""
+    con = db_init()
+    try:
+        rows = con.execute("SELECT id, started, duration_s, actions, cost, loot, claims, loot_mu, loadout "
+                           "FROM sessions WHERE mode='Mining' AND COALESCE(is_segment,0)=0 ORDER BY id DESC").fetchall()
+    finally:
+        con.close()
+    out = []
+    for sid, st, dur, act, cost, loot, cl, mu, lo in rows:
+        cost, loot, mu = cost or 0.0, loot or 0.0, mu or loot or 0.0
+        out.append({"id": sid, "started": st, "dur": dur or 0.0, "drops": act or 0, "claims": cl or 0,
+                    "hit": (cl or 0) / act * 100 if act else 0.0, "cost": cost, "loot": loot, "mu": mu,
+                    "ret": loot / cost * 100 if cost else 0.0, "ret_mu": mu / cost * 100 if cost else 0.0,
+                    "ph": (mu - cost) / (dur / 3600) if dur and dur > 60 else 0.0, "loadout": lo or ""})
+    return out
 
 
 def mine_stats(drops, claims):
@@ -3776,6 +3830,8 @@ def plausible_pos(c, last, dt, max_speed=40.0):
         for i, ch in enumerate(sv):
             for alt in OCR_CONFUSE.get(ch, ""):
                 out |= variants(sv[:i] + alt + sv[i + 1:], depth - 1)
+            if len(sv) > 3:                       # OCR hat eine Ziffer zu viel gelesen (z. B. 5078 -> 15078)
+                out.add(sv[:i] + sv[i + 1:])
         return out
     best = None
     vx = [int(v) for v in variants(str(c[0]), 2)]
@@ -3916,6 +3972,19 @@ RIPCRAZE_MAPS = {   # Planet: (Dateiname-Anfang, bekannter Pfad, left, top, righ
     "Cyrene": ("Cyrene-map-new", "/static/media/Cyrene-map-new.CracPwwU.webp", 131072, 81920, 139264, 73728),
     "Arkadia": ("Arkadia", "/static/media/Arkadia.DQgBTKvr.webp", 8192, 32768, 32768, 8193),
 }
+INSTANCE_ZONE = "Instanz"
+
+
+def planet_of(x, y, prefer=None, margin=600):
+    """Planet anhand der Koordinaten (Kartengrenzen). None = ausserhalb jeder Planetenkarte (Instanz/Hoehle)."""
+    order = ([prefer] if prefer in RIPCRAZE_MAPS else []) + [k for k in RIPCRAZE_MAPS if k != prefer]
+    for pl in order:
+        _s, _p, left, top, right, bottom = RIPCRAZE_MAPS[pl]
+        if left - margin <= x <= right + margin and min(top, bottom) - margin <= y <= max(top, bottom) + margin:
+            return pl
+    return None
+
+
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36"
 
 
@@ -4016,10 +4085,32 @@ def ripcraze_download(planet):
 
 # ----------------------------------------------------------------- Sprache (Deutsch / English)
 APP_NAME = "Entropia Tracker from Pax"
+APP_VERSION = "1.0"
+GITHUB_REPO = "Paxhou/entropia-tracker-from-pax"
+RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
+
+
+def _ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4]) or (0,)
+
+
+def check_latest_release(timeout=8):
+    """Neueste Release-Version von GitHub (oder None)."""
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                                     headers={"User-Agent": APP_NAME, "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        tag = d.get("tag_name") or ""
+        if tag and _ver_tuple(tag) > _ver_tuple(APP_VERSION):
+            return tag
+    except Exception:
+        pass
+    return None
 LANG = "de"
 I18N_EN = {
 # Navigation / Seiten
-"DASHBOARD": "DASHBOARD", "DETAILS": "DETAILS", "SESSIONS": "SESSIONS", "SKILLS": "SKILLS", "MOBS": "MOBS",
+"⬆ Update verfügbar": "⬆ Update available", "DASHBOARD": "DASHBOARD", "DETAILS": "DETAILS", "SESSIONS": "SESSIONS", "SKILLS": "SKILLS", "MOBS": "MOBS",
 "LOADOUTS": "LOADOUTS", "INVENTAR": "INVENTORY", "MINING": "MINING", "FISHING": "FISHING",
 "TRADE-RADAR": "TRADE RADAR", "EINSTELLUNGEN": "SETTINGS",
 # Buttons / allgemein
@@ -4126,6 +4217,101 @@ I18N_EN = {
 "Fehler": "Error", "Hinweis": "Note", "automatisch": "automatic", "manuell": "manual", "erkannt": "detected",
 "Ja": "Yes", "Nein": "No", "Sprache": "Language", "Erz": "Ore", "Sonde(n)": "probe(s)",
 "Weiter": "Continue", "läuft": "running", "Laufende Session speichern?": "Save running session?",
+'Swunt-Wecker: Sekunden einstellen …': 'Swunt alarm: set seconds …',
+'+ weiteres Item': '+ another item',
+'davon im Kampf': 'of it in combat',
+'Baue .exe im Hintergrund …': 'Building .exe in the background …',
+'Bereich zu klein – nochmal ziehen': 'Area too small – drag again',
+'Bitte als HH:MM eintragen, z. B. 21:30.': 'Please enter as HH:MM, e.g. 21:30.',
+'Bitte den erzielten Verkaufspreis eintragen.': 'Please enter the achieved sale price.',
+'Bitte eine Ressource wählen.': 'Please choose a resource.',
+'Bitte einen Betrag in PED (> 0) eintragen.': 'Please enter an amount in PED (> 0).',
+'Bitte einen Namen eingeben.': 'Please enter a name.',
+"Bitte unten in 'Verkäufe / Verbrauch' eine Buchung auswählen.": "Please select an entry below in 'Sales / usage'.",
+"Bitte zuerst die Zeile 'Shrapnel' auswählen.": "Please select the 'Shrapnel' row first.",
+'Bitte zuerst ein Item auswählen.': 'Please select an item first.',
+'Bitte zuerst ein Loadout auswählen.': 'Please select a loadout first.',
+'Bitte zuerst ein Rechteck ziehen.': 'Please drag a rectangle first.',
+'Bitte zuerst einen Kauf auswählen.': 'Please select a purchase first.',
+'Das ist ein Abschnitt einer anderen Session – Abschnitte': 'This is a segment of another session – segments',
+'Decay nicht gefunden – bitte prüfen/ergänzen.': 'Decay not found – please check/add it.',
+'Der 2. Punkt braucht andere Koordinaten als der erste': 'The 2nd point needs different coordinates than the first',
+'Der 2. Punkt liegt zu nah am ersten – bitte weiter entfernt klicken.': 'The 2nd point is too close to the first – please click further away.',
+'Einstellungen gespeichert': 'Settings saved',
+'Entropia Tracker – keine Session (▶ oder Start)': 'Entropia Tracker – no session (▶ or Start)',
+'Entropia Universe ist eine Marke von MindArk. Kein offizielles Tool.': 'Entropia Universe is a trademark of MindArk. Not an official tool.',
+'Erhalten, aber nicht als Loot gezählt': 'Received, but not counted as loot',
+'Es läuft keine Session. Der Tracker startet sie beim ersten Schuss,': 'No session running. The tracker starts one at the first shot,',
+'Es läuft schon eine Session – bitte zuerst beenden.': 'A session is already running – please stop it first.',
+'F7: zuerst unter MINING → Position & OCR den Koordinaten-Bereich wählen': 'F7: first choose the coordinate area under MINING → Position & OCR',
+'Für diesen Kauf ist kein TT-Wert eingetragen – bitte erst TT eintragen': 'No TT value entered for this purchase – please enter TT first',
+'Gebiet braucht mindestens 3 Ecken.': 'An area needs at least 3 corners.',
+'Gebiet zeichnen: in der Karte Eckpunkte anklicken, Rechtsklick = fertig, Esc = abbrechen': 'Draw area: click corners on the map, right-click = done, Esc = cancel',
+'Gebiets-Route': 'Area route',
+'Im Gebiet ist schon alles beprobt (oder es ist zu klein).': 'Everything in the area is already probed (or it is too small).',
+'Im Umkreis ist schon alles erkundet – Radius vergrößern.': 'Everything nearby is already explored – increase the radius.',
+'In der Zwischenablage ist kein Inventar.': 'There is no inventory in the clipboard.',
+'Item-Name:': 'Item name:',
+'Kalibrieren: Punkt 1 auf dem Kartenbild anklicken (z. B. deine Position)': 'Calibrate: click point 1 on the map image (e.g. your position)',
+'Karte kalibriert – Funde, Spur und Position liegen jetzt auf der Spielkarte': 'Map calibrated – finds, trail and position are now on the game map',
+"Kein chat.log gesetzt – 'Log-Datei…' klicken": "No chat.log set – click 'Log file…'",
+"Keine Menge im Bestand – bitte 'Wert/Stk' nutzen.": "No quantity in stock – please use 'Value/pc'.",
+'Keine aktuelle Position bekannt.': 'No current position known.',
+'Position lesen (F7) oder Start-X/Y eintragen.': 'Read position (F7) or enter start X/Y.',
+'Keine laufende Session. Gespeicherte Sessions:': 'No running session. Saved sessions:',
+'Lese Markups vom Bildschirm …': 'Reading markups from screen …',
+'Lese chat.log … (kann ein paar Sekunden dauern)': 'Reading chat.log … (may take a few seconds)',
+'Mining-Karte': 'Mining map',
+'Name für diesen Abschnitt (z. B. Mob, Spot, Test):': 'Name for this segment (e.g. mob, spot, test):',
+'MU aus dem Spiel übernommen': 'MU taken from game',
+'Neue Version erkannt – starte neu …': 'New version detected – restarting …',
+'Neuer Name:': 'New name:',
+'Neuer Tag – Dauer-Tracking läuft in einer neuen Tages-Session weiter': 'New day – continuous tracking continues in a new daily session',
+'Noch keine Funde mit Position.': 'No finds with position yet.',
+'Position einrichten unter MINING → Position & OCR,': 'Set up position under MINING → Position & OCR,',
+'Noch keine Route geplant.': 'No route planned yet.',
+'Noch zu wenig Messpunkte – der Wert wird ab jetzt alle 10 Minuten festgehalten.': 'Not enough data points yet – the value is recorded every 10 minutes from now on.',
+'Punkt 2 anklicken – möglichst weit vom ersten entfernt (z. B. ein Teleporter)': 'Click point 2 – as far as possible from the first (e.g. a teleporter)',
+'Radar-Bereich gespeichert – beim Laufen wird die Karte jetzt automatisch aufgebaut': 'Radar area saved – the map now builds itself while you walk',
+'Radar-Maßstab gespeichert': 'Radar scale saved',
+'Route fertig!': 'Route done!',
+'Slot wählen und mind. 2 Buchstaben vom Item-Namen eingeben.': 'Choose a slot and type at least 2 letters of the item name.',
+'Speichere Kartenbild …': 'Saving map image …',
+'Spielzeit gesetzt': 'Game time set',
+'Suche die Koordinaten-Anzeige auf dem Bildschirm …': 'Searching the coordinate display on screen …',
+'Welche Koordinaten hat dieser Punkt? (X, Y)': 'What coordinates does this point have? (X, Y)',
+'Zuerst mit 🗺+ die Spielkarte übernehmen.': 'First load the game map with 🗺+.',
+'automatisch aufbauen': 'build automatically',
+'unbekannt – F7 drücken (Bildschirm lesen) oder Positions-Link im Chat posten': 'unknown – press F7 (read screen) or post a position link in chat',
+'○ NICHT IM KAMPF': '○ NOT IN COMBAT',
+'● IM KAMPF': '● IN COMBAT',
+'● Aufnahme': '● Recording',
+'● nicht gespeichert': '● not saved',
+'◧ Abschnitt': '◧ Segment',
+'◼ Abschnitt beenden': '◼ End segment',
+'✎ Eckpunkte anklicken · Rechtsklick = fertig · Esc = abbrechen': '✎ Click corners · right-click = done · Esc = cancel',
+'▶ Weiter': '▶ Continue',
+'Nach Updates suchen': 'Check for updates',
+'Du hast die neueste Version': 'You have the latest version',
+'🐞 Fehler melden / Idee': '🐞 Report bug / idea',
+'beim Start prüfen': 'check on start',
+'Version / Feedback': 'Version / Feedback',
+'Auswertung': 'Analysis',
+'Mining-Läufe im Vergleich': 'Mining runs compared',
+'Hotspots – wo deine Drops am meisten bringen': 'Hotspots – where your drops pay best',
+'Rastergröße (m):': 'Grid size (m):',
+'Mitte (X, Y)': 'Center (X, Y)',
+'Top-Ressource': 'Top resource',
+'Summe TT': 'Total TT',
+'Treffer': 'Hits',
+'Noch keine gespeicherten Mining-Sessions.': 'No saved mining sessions yet.',
+'Hotspot kopiert': 'Hotspot copied',
+'Noch zu wenige Drops mit Position (Position & OCR einrichten).': 'Too few drops with position yet (set up Position & OCR).',
+'Nur Gebiete mit mind. 3 Drops.': 'Only areas with at least 3 drops.',
+'Doppelklick = Wegpunkt in die Zwischenablage. Zeitraum oben rechts umschaltbar.': 'Double-click = waypoint to clipboard. Period switchable top right.',
+'Instanz/Höhle erkannt – Position wird nicht auf die Planetenkarte übertragen': 'Instance/cave detected – position is not put on the planet map',
+'Return TT': 'Return TT',
+'Return MU': 'Return MU',
 }
 
 _TR_RE = None
@@ -4365,8 +4551,27 @@ def run_gui():
     logo.pack(fill="x", padx=16, pady=(16, 18))
     tk.Label(logo, text="ENTROPIA", bg=SIDE, fg=FG, font=("Segoe UI Black", 13)).pack(side="left")
     tk.Label(logo, text=" TRACKER", bg=SIDE, fg=BLUE, font=("Segoe UI Black", 13)).pack(side="left")
-    tk.Label(side, text="from Pax", bg=SIDE, fg=DIM, font=("Segoe UI Semibold", 8)).pack(anchor="w", padx=18,
-                                                                                         pady=(0, 8))
+    tk.Label(side, text=f"from Pax  ·  v{APP_VERSION}", bg=SIDE, fg=DIM, font=("Segoe UI Semibold", 8)).pack(
+        anchor="w", padx=18, pady=(0, 8))
+    upd_box = tk.Frame(side, bg=SIDE)
+    upd_box.pack(anchor="w", fill="x")
+    upd_l = tk.Label(upd_box, text="", bg=SIDE, fg="#3ecf8e", font=("Segoe UI Semibold", 9), cursor="hand2")
+
+    def _show_update(tag):
+        upd_l.config(text=tr("⬆ Update verfügbar") + f": {tag}")
+        upd_l.pack(anchor="w", padx=18, pady=(0, 8))
+        upd_l.bind("<Button-1>", lambda e: __import__("webbrowser").open(RELEASES_URL))
+
+    def _upd_thread():
+        if not cfg.get("update_check", True):
+            return
+        tag = check_latest_release()
+        if tag:
+            try:
+                root.after(0, lambda: _show_update(tag))
+            except Exception:
+                pass
+    threading.Thread(target=_upd_thread, daemon=True).start()
 
     mode_var = tk.StringVar(value=MODES[0])
     mode_box = ttk.Combobox(side, textvariable=mode_var, values=MODES, width=18, state="readonly")
@@ -4774,6 +4979,18 @@ def run_gui():
     lang_cb.bind("<<ComboboxSelected>>", lang_change)
     flat_btn(r0, "Startfenster wieder zeigen / show launcher", lambda: (cfg.__setitem__("launcher_skip", False),
                                                                       save_config(cfg)), pady=3).pack(side="left", padx=8)
+    r0b = srow("Version / Feedback")
+    clbl(r0b, f"v{APP_VERSION}", font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
+    import webbrowser as _wb
+    flat_btn(r0b, "Nach Updates suchen", lambda: threading.Thread(target=lambda: (
+        lambda t_: root.after(0, lambda: (_show_update(t_) if t_ else set_status("Du hast die neueste Version")))
+    )(check_latest_release()), daemon=True).start(), pady=3).pack(side="left")
+    flat_btn(r0b, "🐞 Fehler melden / Idee", lambda: _wb.open(f"https://github.com/{GITHUB_REPO}/issues/new"),
+             pady=3).pack(side="left", padx=8)
+    upd_var = tk.BooleanVar(value=bool(cfg.get("update_check", True)))
+    tk.Checkbutton(r0b, text="beim Start prüfen", variable=upd_var, bg=CARD, fg=DIM, activebackground=CARD,
+                   selectcolor=CARD2, command=lambda: (cfg.__setitem__("update_check", upd_var.get()),
+                                                      save_config(cfg))).pack(side="left")
     r2 = srow("Avatar-Name (für Globals)")
     name_e = entry(r2, 30, cfg["avatar_name"])
     name_e.config(bg=CARD2)
@@ -5512,7 +5729,23 @@ def run_gui():
 
     state["self_mtime"] = os.path.getmtime(sys.executable if FROZEN else __file__)
 
+    def check_build_flag():
+        """build_exe.flag im Tracker-Ordner -> build_exe.bat unsichtbar starten."""
+        try:
+            fl = APP_DIR / "build_exe.flag"
+            bat = APP_DIR / "build_exe.bat"
+            if fl.exists() and bat.exists() and os.name == "nt":
+                fl.unlink()
+                log = APP_DIR / "build_log.txt"
+                subprocess.Popen(
+                    f'cmd /c ""{bat}" < nul > "{log}" 2>&1"',
+                    cwd=str(APP_DIR), creationflags=0x08000000)
+                set_status("Baue .exe im Hintergrund …")
+        except Exception as e:
+            log_error(f"build flag: {e}")
+
     def watch_update():
+        check_build_flag()
         if FROZEN:      # als .exe kein Selbst-Update ueber die .py-Datei
             return
         try:
@@ -7268,6 +7501,30 @@ def run_gui():
             save_loadouts(loadouts)
         cfg["fix_probe_1"] = True
         save_config(cfg)
+    if not cfg.get("fix_track_inst_1"):
+        # einmalig: Spur-Punkte aus Instanzen/Hoehlen (eigene Koordinaten) und OCR-Ausreisser von der Planetenkarte nehmen
+        try:
+            con_ = mine_db()
+            rows_ = con_.execute("SELECT id,x,y FROM mining_track ORDER BY id").fetchall()
+            bad_ = [r_[0] for r_ in rows_ if planet_of(r_[1], r_[2], cfg.get("planet", "Calypso")) is None]
+            for i_ in range(1, len(rows_) - 1):    # Einzel-Ausreisser: weit weg von beiden Nachbarn
+                a_, b_, c_ = rows_[i_ - 1], rows_[i_], rows_[i_ + 1]
+                if math.hypot(b_[1] - a_[1], b_[2] - a_[2]) > 1500 and math.hypot(b_[1] - c_[1], b_[2] - c_[2]) > 1500 \
+                        and math.hypot(a_[1] - c_[1], a_[2] - c_[2]) < 300:
+                    bad_.append(b_[0])
+            for i_ in set(bad_):
+                con_.execute("DELETE FROM mining_track WHERE id=?", (i_,))
+            for t_ in ("mining_drops", "mining_claims"):
+                for id_, x_, y_ in con_.execute(f"SELECT id,x,y FROM {t_} WHERE x IS NOT NULL").fetchall():
+                    if planet_of(x_, y_, cfg.get("planet", "Calypso")) is None:
+                        con_.execute(f"UPDATE {t_} SET planet=? WHERE id=?", (INSTANCE_ZONE, id_))
+            con_.commit()
+            con_.close()
+            mstate["track"].clear()          # wird beim Kartenzeichnen neu aus der Datenbank geladen
+        except Exception as e_:
+            _mlog("fix_track_inst_1", e_)
+        cfg["fix_track_inst_1"] = True
+        save_config(cfg)
     if not cfg.get("fix_bait_1"):
         # einmalig: 0.005 PED/Stk war versehentlich bei Vibrant Sweat statt bei Baitfish gelandet
         pm = inv_price_map()
@@ -7295,6 +7552,20 @@ def run_gui():
 
     def set_pos(planet, x, y, z, src):
         old = mstate["pos"]
+        pl_ = planet_of(float(x), float(y), planet or cfg.get("planet", "Calypso"))
+        if pl_ is None:
+            # Instanz / Hoehle mit eigenen Koordinaten: nicht auf die Planetenkarte, Spur oder Route
+            if not (old and old.get("planet") == INSTANCE_ZONE):
+                mstate["track"].append(None)
+                set_status("Instanz/Höhle erkannt – Position wird nicht auf die Planetenkarte übertragen")
+            mstate["pos"] = {"planet": INSTANCE_ZONE, "x": float(x), "y": float(y),
+                             "z": float(z) if z is not None else None, "src": src, "t": time.time()}
+            mining_pos_label()
+            return
+        planet = pl_
+        if pl_ != cfg.get("planet") and pl_ in RIPCRAZE_MAPS and "OCR" in src:
+            cfg["planet"] = pl_
+            save_config(cfg)
         if "OCR" in src:
             tr = mstate["track"]
             last = tr[-1] if tr else None
@@ -7788,8 +8059,8 @@ def run_gui():
         body = tk.Frame(parent, bg=BG)
         body.pack(fill="both", expand=True)
         tab_l = {}
-        for k, t in (("overview", "Übersicht"), ("claims", "Claims"), ("route", "Route planen"),
-                     ("setup", "Position & OCR")):
+        for k, t in (("overview", "Übersicht"), ("analysis", "Auswertung"), ("claims", "Claims"),
+                     ("route", "Route planen"), ("setup", "Position & OCR")):
             l_ = tk.Label(tabs, text=t, bg=CARD, fg=DIM, padx=14, pady=6, cursor="hand2",
                           font=("Segoe UI Semibold", 9))
             l_.pack(side="left", padx=(0, 4))
@@ -7803,8 +8074,8 @@ def run_gui():
         cb.bind("<<ComboboxSelected>>", lambda e: (mstate.__setitem__("scope", scope.get()), build_mining(parent)))
         clbl(tabs, "Zeitraum:", fg=DIM, bg=BG).pack(side="right")
         mui["body"] = body
-        {"overview": mining_overview, "claims": mining_claims, "route": mining_route,
-         "setup": mining_setup}[mstate["tab"]](body)
+        {"overview": mining_overview, "analysis": mining_analysis, "claims": mining_claims, "route": mining_route,
+         "setup": mining_setup}.get(mstate["tab"], mining_overview)(body)
 
     def mining_refresh():
         if state.get("page") == "mining" and mstate["tab"] in ("overview", "claims"):
@@ -7953,6 +8224,85 @@ def run_gui():
         clbl(mc, "Doppelklick auf eine Ressource = Route dafür planen. Markups kommen von Entropia Nexus (7 Tage) "
                  "bzw. deinen eigenen Preisen im Inventar.", fg=DIM, font=("Segoe UI", 8)).pack(anchor="w", padx=12,
                                                                                                pady=(0, 10))
+
+    def mining_analysis(body):
+        runs = mining_runs()
+        rc = card(body)
+        rc.pack(fill="x")
+        cap(rc, "Mining-Läufe im Vergleich").pack(anchor="w", padx=12, pady=(10, 4))
+        cols = ("Start", "Dauer", "Loadout", "Drops", "Claims", "Treffer", "Kosten", "Loot TT", "Return TT",
+                "Return MU", "PED/h (MU)")
+        tv = ttk.Treeview(rc, columns=cols, show="headings", height=min(8, max(3, len(runs))))
+        for c_, w in zip(cols, (125, 65, 150, 55, 55, 65, 70, 70, 75, 75, 85)):
+            tv.heading(c_, text=c_)
+            tv.column(c_, width=w, anchor="w" if c_ in ("Start", "Loadout") else "e")
+        tv.tag_configure("good", foreground=GOOD)
+        tv.tag_configure("bad", foreground=BAD)
+        tot = {"drops": 0, "claims": 0, "cost": 0.0, "loot": 0.0, "mu": 0.0, "dur": 0.0}
+        for r in runs:
+            for k_ in tot:
+                tot[k_] += r[k_]
+            tv.insert("", "end", tags=("good" if r["ret_mu"] >= 100 else "bad",), values=(
+                r["started"][:16], fmt_time(r["dur"]), r["loadout"], r["drops"], r["claims"], f"{r['hit']:.0f} %",
+                f"{r['cost']:.2f}", f"{r['loot']:.2f}", f"{r['ret']:.0f} %", f"{r['ret_mu']:.0f} %",
+                f"{r['ph']:+.2f}"))
+        tv.pack(fill="x", padx=12, pady=(0, 4))
+        if runs and tot["cost"]:
+            clbl(rc, f"Gesamt: {len(runs)} Läufe · {tot['drops']} Drops · Treffer "
+                     f"{tot['claims'] / max(1, tot['drops']) * 100:.0f} % · Kosten {tot['cost']:.2f} PED · "
+                     f"Return TT {tot['loot'] / tot['cost'] * 100:.0f} % · mit MU {tot['mu'] / tot['cost'] * 100:.0f} % · "
+                     f"Ø pro Drop {tot['cost'] / max(1, tot['drops']):.3f} PED Kosten / "
+                     f"{tot['loot'] / max(1, tot['drops']):.3f} PED TT",
+                 fg=GOOD if tot["mu"] >= tot["cost"] else BAD, font=("Segoe UI Semibold", 9)).pack(
+                anchor="w", padx=12, pady=(0, 10))
+        elif not runs:
+            clbl(rc, "Noch keine gespeicherten Mining-Sessions.", fg=DIM).pack(anchor="w", padx=12, pady=(0, 10))
+
+        drops, claims = scoped()
+        cell_v = tk.StringVar(value=str(cfg.get("hotspot_cell", 300)))
+        hc = card(body)
+        hc.pack(fill="both", expand=True, pady=(8, 0))
+        top_ = tk.Frame(hc, bg=CARD)
+        top_.pack(fill="x", padx=12, pady=(10, 4))
+        cap(top_, "Hotspots – wo deine Drops am meisten bringen").pack(side="left")
+        clbl(top_, "Rastergröße (m):", fg=DIM).pack(side="right", padx=(0, 4))
+        cb_ = ttk.Combobox(top_, textvariable=cell_v, values=["150", "300", "500", "1000"], width=6,
+                           state="readonly")
+        cb_.pack(side="right")
+        cb_.bind("<<ComboboxSelected>>", lambda e: (cfg.__setitem__("hotspot_cell", int(cell_v.get())),
+                                                    save_config(cfg), build_mining(pages["mining"])))
+        spots = mining_hotspots(drops, claims, int(cfg.get("hotspot_cell", 300)))
+        cols = ("Mitte (X, Y)", "Drops", "Claims", "Treffer", "TT/Drop", "Ø Claim", "Summe TT", "Top-Ressource")
+        hv = ttk.Treeview(hc, columns=cols, show="headings", height=10)
+        for c_, w in zip(cols, (130, 60, 60, 70, 75, 75, 80, 170)):
+            hv.heading(c_, text=c_)
+            hv.column(c_, width=w, anchor="w" if c_ in ("Mitte (X, Y)", "Top-Ressource") else "e")
+        hv.tag_configure("good", foreground=GOOD)
+        cpd = mining_cost_per_drop()
+        for i_, r in enumerate(spots):
+            hv.insert("", "end", iid=str(i_), tags=("good" if cpd and r["tt_drop"] >= cpd else "",), values=(
+                f"{r['x']:.0f}, {r['y']:.0f}", r["drops"], r["claims"], f"{r['hit']:.0f} %", f"{r['tt_drop']:.3f}",
+                f"{r['avg_claim']:.2f}", f"{r['tt']:.2f}", r["top"]))
+        hv.pack(fill="both", expand=True, padx=12, pady=(0, 4))
+
+        def copy_spot(_=None):
+            sel = hv.selection()
+            if not sel:
+                return
+            r = spots[int(sel[0])]
+            planet = cfg.get("planet", "Calypso")
+            cmd = f"/wp [{planet}, {int(r['x'])}, {int(r['y'])}, 100, Hotspot]"
+            root.clipboard_clear()
+            root.clipboard_append(cmd)
+            set_status(f"Hotspot kopiert: {cmd} – im Spiel in den Chat einfügen + Enter")
+        hv.bind("<Double-1>", copy_spot)
+        clbl(hc, (f"Nur Gebiete mit mind. 3 Drops. Grün = TT pro Drop über deinen Kosten ({cpd:.3f} PED/Drop). "
+                  if cpd else "Nur Gebiete mit mind. 3 Drops. ")
+             + "Doppelklick = Wegpunkt in die Zwischenablage. Zeitraum oben rechts umschaltbar.",
+             fg=DIM, font=("Segoe UI", 8), wraplength=1000, justify="left").pack(anchor="w", padx=12, pady=(0, 10))
+        if not spots:
+            clbl(hc, "Noch zu wenige Drops mit Position (Position & OCR einrichten).", fg=DIM).pack(
+                anchor="w", padx=12, pady=(0, 10))
 
     def mining_claims(body):
         drops, claims = scoped()
