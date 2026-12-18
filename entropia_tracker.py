@@ -8,6 +8,7 @@ Modi: Hunting, Mining, Crafting
 Start: python entropia_tracker.py   (nur Python-Standardbibliothek noetig)
 """
 import ctypes
+import traceback
 import json
 import math
 import os
@@ -29,6 +30,13 @@ APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).re
 CONFIG_PATH = APP_DIR / "tracker_config.json"
 DB_PATH = APP_DIR / "tracker_sessions.db"
 UNMATCHED_PATH = APP_DIR / "unbekannte_zeilen.log"
+IGNORE_SYS_RE = re.compile(
+    r"has logged (?:in|out)$|away from keyboard|^Equip Effect|^Item Set Effect|has been challenged!|"
+    r"^Robot forces have launched|has taken control of the land area|^The vehicle \(.+\) is returned|"
+    r"^New Mission received|^Mission updated|^Added waypoint to map|^You are not wounded|"
+    r"^Healing is diminished|^Reduced [\d.]+ points of critical damage|has reached tier [\d.]+$|"
+    r"^\[[A-Za-z ]+, -?\d+, -?\d+, -?\d+, .*\]$|^Picked up |^Vehicle took |^You have successfully traded with |^Request sent$|"
+    r"^The transaction was completed successfully$")
 LOADOUT_PATH = APP_DIR / "loadouts.json"
 ITEM_CACHE_PATH = APP_DIR / "item_cache.json"
 RUNNING_PATH = APP_DIR / "laufende_session.json"
@@ -37,7 +45,9 @@ NEXUS_DIR = APP_DIR / "nexus_cache"
 API_TEST_PATH = APP_DIR / "api_selftest.json"
 SHOT_DIR = APP_DIR / "screenshots"
 
-MODES = ["Hunting", "Mining", "Fishing", "Crafting"]
+MODES = ["Hunting", "Mining", "Fishing", "Crafting", "Space", "Handel"]
+LOADOUT_MODES = MODES + ["Harvesting"]   # Harvesting: nur Loadout-Kategorie, laeuft als Zusatzspalte in jeder Session mit
+COMBAT_MODES = ("Hunting", "Space")   # Space rechnet wie Hunting (eigenes Loadout, eigene Auswertung)
 FISH_RE = re.compile(r"(?i)fish|carp|pike|bass\b|\bcod\b|\beel\b|trout|salmon|tuna|sucker|longmouth")
 
 # Muster sind in tracker_config.json editierbar. Leere Muster = deaktiviert.
@@ -70,7 +80,8 @@ DEFAULT_CONFIG = {
     "avatar_name": "",
     "own_channel": "System",
     "globals_channel": "Globals",
-    "cost_per_action": {"Hunting": 0.0, "Mining": 0.0, "Fishing": 0.0, "Crafting": 0.0},
+    "cost_per_action": {"Hunting": 0.0, "Mining": 0.0, "Fishing": 0.0, "Crafting": 0.0, "Space": 0.0,
+                        "Harvesting": 0.0, "Handel": 0.0},
     "probe_cost": 0.05,
     "probes_per_drop": {"Erz": 2, "Enmatter": 1},   # Sonden pro Drop je Suchart
     "mining_search": "Enmatter",
@@ -166,7 +177,7 @@ def load_config():
         cfg["config_version"] = 3
     if cfg.get("config_version", 1) < 4:
         cfg["config_version"] = 4
-    for m_ in MODES:
+    for m_ in LOADOUT_MODES:
         cfg.setdefault("cost_per_action", {}).setdefault(m_, 0.0)
     if cfg.get("config_version", 1) < 6:
         cfg["ocr_live"] = True     # Live-Position + Laufspur standardmaessig an
@@ -204,6 +215,143 @@ def find_chat_log():
     return None
 
 
+# ----------------------------------------------------------------- Backup
+BACKUP_DIR = APP_DIR / "backups"
+
+
+def desktop_dir():
+    """Desktop-Ordner (auch bei OneDrive-Umleitung)."""
+    cands = []
+    for env_ in ("OneDrive", "OneDriveConsumer"):
+        if os.environ.get(env_):
+            cands.append(Path(os.environ[env_]) / "Desktop")
+    cands.append(Path.home() / "Desktop")
+    for c_ in cands:
+        if c_.is_dir():
+            return c_
+    return None
+
+
+def code_backup_desktop(keep=5):
+    """Kopiert den Tracker-Code (nur bei Aenderung) in Desktop/Entropia Tracker Backup. -> Pfad oder None"""
+    import shutil, hashlib
+    try:
+        if FROZEN:
+            return None
+        dd_ = desktop_dir()
+        src_ = Path(__file__).resolve()
+        if not dd_ or not src_.exists():
+            return None
+        dst_dir = dd_ / "Entropia Tracker Backup"
+        dst_dir.mkdir(exist_ok=True)
+        h_ = hashlib.sha1(src_.read_bytes()).hexdigest()
+        cur_ = dst_dir / "entropia_tracker.py"
+        if cur_.exists() and hashlib.sha1(cur_.read_bytes()).hexdigest() == h_:
+            return cur_
+        if cur_.exists():   # alten Stand mit Datum aufheben
+            shutil.copy2(cur_, dst_dir / ("entropia_tracker_" + datetime.fromtimestamp(cur_.stat().st_mtime)
+                                          .strftime("%Y-%m-%d_%H%M") + ".py"))
+        shutil.copy2(src_, cur_)
+        olds_ = sorted(dst_dir.glob("entropia_tracker_*.py"))
+        for o_ in olds_[:-keep]:
+            o_.unlink()
+        return cur_
+    except Exception:
+        _mlog("code_backup_desktop", traceback.format_exc())
+        return None
+
+
+def make_backup(tag="", keep=7):
+    """Datenbank (konsistent per SQLite-Backup), Einstellungen und Loadouts nach backups/JJJJ-MM-TT[_tag] kopieren.
+    Behaelt die letzten `keep` Tages-Backups (+ die letzten 3 Update-Backups). -> Zielordner oder None"""
+    import shutil
+    try:
+        BACKUP_DIR.mkdir(exist_ok=True)
+        dst = BACKUP_DIR / (datetime.now().strftime("%Y-%m-%d") + (f"_{tag}" if tag else ""))
+        if tag:
+            dst = BACKUP_DIR / (datetime.now().strftime("%Y-%m-%d_%H%M") + f"_{tag}")
+        dst.mkdir(exist_ok=True)
+        if DB_PATH.exists():
+            src = sqlite3.connect(str(DB_PATH), timeout=10)
+            out = sqlite3.connect(str(dst / DB_PATH.name))
+            try:
+                src.backup(out)
+            finally:
+                out.close()
+                src.close()
+        for f in (CONFIG_PATH, LOADOUT_PATH, RUNNING_PATH, APP_DIR / "konto_inventar.txt"):
+            if f.exists():
+                shutil.copy2(f, dst / f.name)
+        days = sorted(d for d in BACKUP_DIR.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name))
+        upd = sorted(d for d in BACKUP_DIR.iterdir() if d.is_dir() and "_" in d.name)
+        for d in days[:-keep] + upd[:-3]:
+            shutil.rmtree(d, ignore_errors=True)
+        return dst
+    except Exception as e:
+        _mlog("backup", e)
+        return None
+
+
+def restore_tables(backup_db, tables, drop_hist_after=None):
+    """Einzelne Tabellen aus einem Backup zurueckholen (alles andere bleibt, wie es ist)."""
+    con = db_init()
+    try:
+        con.execute("ATTACH DATABASE ? AS bak", (str(backup_db),))
+        for t in tables:
+            con.execute(f"DELETE FROM main.{t}")
+            con.execute(f"INSERT INTO main.{t} SELECT * FROM bak.{t}")
+        if drop_hist_after:
+            con.execute("DELETE FROM main.inv_history WHERE ts >= ?", (drop_hist_after,))
+        con.commit()
+        con.execute("DETACH DATABASE bak")
+    finally:
+        con.close()
+
+
+def last_backup_day():
+    try:
+        days = sorted(d.name for d in BACKUP_DIR.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name))
+        return days[-1] if days else None
+    except OSError:
+        return None
+
+
+# ----------------------------------------------------------------- Fehlerbericht (fuer Tester)
+def make_report():
+    """Fehlerbericht als zip neben dem Tracker: Fehler-Log, unbekannte Zeilen, Diagnosedateien, Version und
+    Systeminfo. Ohne Datenbank, ohne Avatar-Namen, ohne Pfade mit Windows-Benutzernamen. -> Pfad der zip"""
+    import platform
+    import zipfile
+    user_ = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+
+    def clean(txt):
+        if user_ and len(user_) > 2:
+            txt = re.sub(re.escape(user_), "<user>", txt, flags=re.I)
+        return txt
+    out = APP_DIR / f"fehlerbericht_{datetime.now():%Y%m%d_%H%M}.zip"
+    info = [f"{APP_NAME} v{APP_VERSION}", f"Start als: {'exe' if FROZEN else 'Python ' + platform.python_version()}",
+            f"System: {platform.platform()}", f"Erstellt: {datetime.now():%Y-%m-%d %H:%M:%S}"]
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.exists() else {}
+    except (OSError, ValueError):
+        cfg = {}
+    for k in ("avatar_name", "chat_log", "auction_mu", "auto_costs", "cost_per_action", "patterns"):
+        cfg.pop(k, None)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("info.txt", "\n".join(info) + "\n")
+        z.writestr("einstellungen.json", clean(json.dumps(cfg, indent=1, ensure_ascii=False, default=str)))
+        for f, tail in (("fehler.log", 400), ("unbekannte_zeilen.log", 300), ("equip_debug.txt", 0),
+                        ("mob_scan_debug.txt", 0), ("api_selftest.json", 0), ("build_log.txt", 80)):
+            p = APP_DIR / f
+            if p.exists():
+                try:
+                    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                    z.writestr(f, clean("\n".join(lines[-tail:] if tail else lines)))
+                except OSError:
+                    pass
+    return out
+
+
 # ----------------------------------------------------------------- Session
 class Session:
     def __init__(self, mode, cost_per_action, heal_cost=0.0, loadout=""):
@@ -213,6 +361,19 @@ class Session:
         self.loadout = loadout
         self.heals = 0
         self.enemy_misses = 0
+        self.harv_att = 0          # Ernte-Versuche (Zusatzspalte, unabhaengig vom Session-Modus)
+        self.harv_fail = 0
+        self.harv_loot = 0.0       # geschaetzter Wert der Ernte
+        self.harv_cost = 0.0
+        self.harv_on = False       # Harvester ausgeruestet (Tool-Erkennung)
+        self.harv_cpa = 0.0
+        self.harv_lo = ""
+        self.harv_items = Counter()
+        self.harv_tt = Counter()
+        self._harv_ts = None
+        self._harv_ctx = None
+        self.trades = 0
+        self.auctions = 0
         self.healed = 0.0
         self.started = time.time()
         self.ended = None
@@ -465,7 +626,7 @@ class Session:
         self._last_loot_dt = dt
         if new:
             shots = self.hits + self.misses
-            self._group_kill = self.mode != "Hunting" or shots > self._shots_mark
+            self._group_kill = self.mode not in COMBAT_MODES or shots > self._shots_mark
             if self._group_kill:
                 spent = self.cost - self._cost_mark
                 self._cost_mark = self.cost
@@ -500,6 +661,7 @@ class ChatParser:
         self.trade_new = 0
         self.mining_q = deque(maxlen=2000)   # Mining-Ereignisse fuer Karte/DB
         self.pos_q = deque(maxlen=200)       # Positionen aus dem Chat
+        self.armor_q = deque(maxlen=20)      # Ruestungsset an/aus (Set-Effekt-Zeilen)
         self.mine_open = None
         self.last_deed = None
         self.mine_drops = 0
@@ -508,6 +670,7 @@ class ChatParser:
         self.kill_item = None
         self._conv_ts = None          # Zeitstempel eines Shrapnel->Universal-Ammo-Umtauschs
         self._conv_items = []         # dabei ignorierte Items (falls es doch eine Missions-Belohnung war)
+        self.conv_pending = None      # (UA-Menge, UA-Wert, Wanduhr) -> Shrapnel nach ein paar Sekunden abbuchen
         self._mission_ts = None       # letzte "Mission completed"-Zeile
         self._attack_ts = None        # letzter eigener Angriff (fuer "Loot nur nach Kampf")
         self.last_sweat_wall = 0.0     # Zeitpunkt des letzten Drops (Doppelzaehlung Taste + Tier-Zeile vermeiden)
@@ -646,6 +809,20 @@ class ChatParser:
             return self._trade(ts, channel, name, text)
 
         if channel == self.cfg["own_channel"]:
+            if s and s.ended is None and "Harvest attempt failed to generate useable" in text:
+                s.harv_att += 1
+                s.harv_fail += 1
+                s.harv_cost += s.harv_cpa
+                s._harv_ctx = ts
+                self.last_event = (hm_ts, "Ernte: leer", "", "dim")
+                return "harvest_fail"
+            if s and s.ended is None and ("successfully traded with" in text or text.startswith("Auction successfully created")):
+                if text.startswith("Auction"):
+                    s.auctions += 1
+                else:
+                    s.trades += 1
+                self.last_event = (hm_ts, "Handel" if "traded" in text else "Auktion erstellt", "", "acc")
+                return "handel"
             bm = re.match(r"You have bought the item: (?P<item>.+?)\. (?P<price>[\d.]+) PED has been withdrawn", text)
             if bm:
                 self.last_buy = (ts, bm.group("item").strip(), float(bm.group("price")))
@@ -659,6 +836,11 @@ class ChatParser:
             r = self._mining(ts, hm_ts, text, s)
             if r:
                 return r
+            if text.startswith("Item Set Effect"):
+                nm_ = armor_set_from_text(text)
+                if nm_:
+                    self.armor_q.append(("off" if "removed" in text else "on", nm_))
+                    return "armor_set"
             pm = POS_SYS_RE.search(text)
             if pm and ("death location" in text or "Reached waypoint" in text):
                 self.pos_q.append((ts, self.cfg.get("planet", "Calypso"), int(pm.group("x")), int(pm.group("y")),
@@ -701,6 +883,7 @@ class ChatParser:
                 self.last_event = (hm_ts, "Missions-Belohnung gezählt", "", "pos")
                 self._conv_items = []
                 self._conv_ts = None
+                self.conv_pending = None
             return "mission"
 
         if (lm := self._m("loot", text)):
@@ -714,6 +897,8 @@ class ChatParser:
                     return "loot"
                 self._conv_ts = ts        # Umtausch: alles mit derselben Sekunde (Blazar-Fragmente ...) gehoert dazu
                 self._conv_items = [(item, qty, val)]
+                pq_, pv_, _w = self.conv_pending or (0.0, 0.0, 0.0)
+                self.conv_pending = (pq_ + qty, pv_ + val, time.time())
                 return "ignored"
             if item in self.cfg["ignore_loot_items"]:
                 return "ignored"
@@ -722,6 +907,23 @@ class ChatParser:
                 self._add_reward(s, ts, item, qty, val)
                 self.last_event = (hm_ts, f"{item[:22]} x{qty:g} (Belohnung)", f"+{val:.4f}", "pos")
                 return "loot"
+            # Ernte (Harvester ausgeruestet oder kurz nach leerem Versuch, nicht direkt nach Kampf): Zusatzspalte
+            harv_ctx_ = s.harv_on or (s._harv_ctx is not None and 0 <= _secs_between(s._harv_ctx, ts) <= 120)
+            fresh_fight_ = self._attack_ts is not None and 0 <= _secs_between(self._attack_ts, ts) <= 15
+            if harv_ctx_ and not fresh_fight_ and not FISH_RE.search(item) \
+                    and item not in self.cfg.get("sweat_items", []) and item != "Shrapnel" \
+                    and not (s.mode == "Mining" and item in MINING_RESOURCES):
+                if ts != s._harv_ts:
+                    s._harv_ts = ts          # Zeilen mit gleichem Zeitstempel = ein Versuch
+                    s.harv_att += 1
+                    s.harv_cost += s.harv_cpa
+                s._harv_ctx = ts
+                s.harv_items[item] += qty
+                s.harv_tt[item] += val
+                est_h_ = self.value_fn(item, qty, val) if self.value_fn else val
+                s.harv_loot += est_h_
+                self.last_event = (hm_ts, f"Ernte: {item[:20]} x{qty:g}", f"+{est_h_:.4f}", "pos")
+                return "harvest"
             # Nur echter Loot zaehlt: Fisch, Sweat, Mining-Ausbeute oder kurz nach eigenem Kampf.
             # Alles andere (Lager/Storage, Belohnungen, Handel, Crafting-Ergebnisse) -> "nicht gezaehlt".
             is_fish = bool(FISH_RE.search(item))
@@ -729,7 +931,7 @@ class ChatParser:
             is_mine = item == self.mine_open or (s.mode == "Mining" and item in MINING_RESOURCES)
             after_fight = self._attack_ts is not None and \
                 0 <= _secs_between(self._attack_ts, ts) <= float(self.cfg.get("loot_after_combat_s", 90))
-            if self.cfg.get("loot_need_combat", True) and s.mode in ("Hunting", "Mining") \
+            if self.cfg.get("loot_need_combat", True) and s.mode in ("Hunting", "Space", "Mining") \
                     and not (is_fish or is_sweat or is_mine or after_fight or item == "Shrapnel"
                              or item in self.cfg.get("always_loot_items", ["Blazar Fragment"])):
                 s.uncounted.append([ts, item, qty, val])
@@ -764,11 +966,12 @@ class ChatParser:
                 s.bottles += qty
                 s.best_pull = max(s.best_pull, qty)
                 self.last_sweat_wall = time.time()
+                self.last_sweat_qty = qty
                 self.last_event = (hm_ts, f"Sweat x{qty:g}", f"+{est:.4f}", "pos")
                 return "sweat"
             self.last_event = (hm_ts, f"{item} x{qty:g}", f"+{est:.4f}", "pos")
             new = s.add_loot_event(ts, est, float(self.cfg.get("kill_window_secs", 2)))
-            self.kill_line = bool(s._group_kill and s.mode == "Hunting")
+            self.kill_line = bool(s._group_kill and s.mode in COMBAT_MODES)
             self.kill_item = (item, qty, val)
             return "loot_new" if new else "loot"
 
@@ -787,12 +990,21 @@ class ChatParser:
             if crit:
                 s.crits += 1
                 s.crit_damage += amt
-            if s.mode == "Hunting":
+            if s.mode in COMBAT_MODES:
+                bl_ = s.by_loadout.setdefault(s.loadout or "(ohne)", {"actions": 0, "cost": 0.0, "loot": 0.0})
+                bl_["hits"] = bl_.get("hits", 0) + 1
+                bl_["dmg"] = bl_.get("dmg", 0.0) + amt
+                if crit:
+                    bl_["crits"] = bl_.get("crits", 0) + 1
+            if s.mode in COMBAT_MODES:
                 s.add_action(1)
             return "hit"
 
         if self._m("miss", text):
             self._attack_ts = ts
+            if s.mode in COMBAT_MODES:
+                bl_ = s.by_loadout.setdefault(s.loadout or "(ohne)", {"actions": 0, "cost": 0.0, "loot": 0.0})
+                bl_["misses"] = bl_.get("misses", 0) + 1
             if "Dodged" in text:
                 s.target_dodged += 1
                 label = "Ziel ausgewichen"
@@ -806,7 +1018,7 @@ class ChatParser:
                 label = "Verfehlt"
             self.last_event = (hm_ts, label, "", "dim")
             s.misses += 1
-            if s.mode == "Hunting":
+            if s.mode in COMBAT_MODES:
                 s.add_action(1)
             return "miss"
 
@@ -896,6 +1108,8 @@ class ChatParser:
                 s.add_action(1)
             return "craft"
 
+        if IGNORE_SYS_RE.search(text):
+            return None
         if self.cfg.get("log_unmatched_system_lines"):
             try:
                 with open(UNMATCHED_PATH, "a", encoding="utf-8") as f:
@@ -957,6 +1171,22 @@ class LogTailer(threading.Thread):
 
 
 # ----------------------------------------------------------------- Datenbank
+def no_activate(w):
+    """Popup/HUD darf dem Spiel nie den Fokus klauen (sonst blendet Windows die Taskleiste ein):
+    WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW (kein Taskleisten-Eintrag, kein Alt-Tab)."""
+    if os.name != "nt":
+        return
+    try:
+        w.update_idletasks()
+        u_ = ctypes.windll.user32
+        hwnd_ = u_.GetParent(w.winfo_id()) or w.winfo_id()
+        st_ = u_.GetWindowLongW(hwnd_, -20)
+        u_.SetWindowLongW(hwnd_, -20, st_ | 0x08000000 | 0x00000080)
+        u_.SetWindowPos(hwnd_, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+    except Exception:
+        pass
+
+
 def db_init():
     con = sqlite3.connect(DB_PATH)
     con.executescript("""
@@ -1029,10 +1259,15 @@ def db_save(s, loot_mu=None, segment=False):
                        "extraktor": round(s.extract_acc, 4)},
         "enh_breaks": s.enh_breaks, "enh_log": s.enh_log[-200:],
         "catches": s.catches, "fish": dict(s.fish), "best_fish": s.best_fish,
+        "harv": {"lo": s.harv_lo, "att": s.harv_att, "fail": s.harv_fail, "loot": round(s.harv_loot, 4), "cost": round(s.harv_cost, 4),
+                 "items": {k: [s.harv_items[k], round(v, 4)] for k, v in s.harv_tt.items()}},
+        "trades": s.trades, "auctions": s.auctions,
+        "sales_profit": round(sales_profit_between(s.started, s.ended or time.time()), 4) if s.mode == "Handel" else 0.0,
         "globals_list": s.globals[-200:],
         "loadout_spans": s.loadout_spans, "by_loadout": s.by_loadout,
-        "best_kill": max((k[1] for k in s.kills), default=0.0),
-        "kill_multis": [round(k[1] / k[2], 3) for k in s.kills if k[2] > 0][-500:],
+        "best_kill": max((k[1] for k in s.kills if k[0] != ""), default=0.0),
+        "kill_multis": [round(k[1] / k[2], 3) for k in s.kills if k[2] > 0 and k[0] != ""][-500:],
+        "kills_list": [[k[0], round(k[1], 5), round(k[2], 5)] for k in s.kills][-3000:],
     }
     con.execute("UPDATE sessions SET kills=?, loot_mu=?, summary=? WHERE id=?",
                 (len(s.kills), round(loot_mu, 4) if loot_mu is not None else None,
@@ -1049,8 +1284,15 @@ def db_save(s, loot_mu=None, segment=False):
         con.execute("INSERT INTO inventory(item,qty,tt,mu_pct) VALUES(?,?,?,100) "
                     "ON CONFLICT(item) DO UPDATE SET qty=qty+excluded.qty, tt=tt+excluded.tt",
                     (i, s.loot_qty[i], round(v, 4)))
+    for i, v in s.harv_tt.items():      # Erntegut: nicht im Session-Loot, aber im Inventar
+        con.execute("INSERT INTO inventory(item,qty,tt,mu_pct) VALUES(?,?,?,100) "
+                    "ON CONFLICT(item) DO UPDATE SET qty=qty+excluded.qty, tt=tt+excluded.tt",
+                    (i, s.harv_items[i], round(v, 4)))
     con.commit()
     con.close()
+    # in der Session schon umgewandelter Loot (z. B. Shrapnel -> Universal Ammo) jetzt abbuchen
+    for item_, q_, price_, kind_ in getattr(s, "consumed", None) or []:
+        inv_sell(item_, q_, price_, kind_)
     return sid
 
 
@@ -1196,6 +1438,8 @@ def parse_account_inventory(text):
     if ci is None:
         ci, cq, cv, cc = 0, 1, 2, 3
     for r in rd[start:]:
+        if start == 0 and len(r) < 3:      # ohne Kopfzeile nur echte Zeilen (Name, Menge, Wert)
+            continue
         try:
             nm = r[ci].strip()
             q = float(str(r[cq]).replace(",", ".")) if cq is not None and cq < len(r) else 1.0
@@ -1203,7 +1447,7 @@ def parse_account_inventory(text):
             c = r[cc].strip() if cc is not None and cc < len(r) else ""
         except (ValueError, IndexError):
             continue
-        if nm:
+        if nm and re.search(r"[A-Za-z]{2}", nm):
             rows.append((nm, q, v, c))
     return rows
 
@@ -1505,16 +1749,21 @@ def mob_db():
         CREATE TABLE IF NOT EXISTS mob_skill(kill_id INTEGER, skill TEXT, amount REAL);
         CREATE INDEX IF NOT EXISTS mob_skill_kill ON mob_skill(kill_id);
         CREATE INDEX IF NOT EXISTS mob_loot_kill ON mob_loot(kill_id);
+        CREATE TABLE IF NOT EXISTS sweat_log(ts REAL, session TEXT, mob TEXT, qty REAL);
     """)
+    try:
+        con.execute("ALTER TABLE mob_kills ADD COLUMN loadout TEXT")
+    except sqlite3.Error:
+        pass
     return con
 
 
 def mob_kill_add(k):
     con = mob_db()
-    cur = con.execute("INSERT INTO mob_kills(ts,session,mob,level,loot_tt,loot_mu,cost,skill,src) "
-                      "VALUES(?,?,?,?,?,?,?,?,?)",
+    cur = con.execute("INSERT INTO mob_kills(ts,session,mob,level,loot_tt,loot_mu,cost,skill,src,loadout) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?)",
                       (k["ts"], k["session"], k["mob"], k.get("level"), round(k["tt"], 4), round(k["mu"], 4),
-                       round(k["cost"], 4), round(k["skill"], 4), k.get("src")))
+                       round(k["cost"], 4), round(k["skill"], 4), k.get("src"), k.get("loadout")))
     kid = cur.lastrowid
     agg = {}
     for it, q, v in k["items"]:
@@ -1538,6 +1787,153 @@ def mob_stats():
     return rows
 
 
+def week_report(monday):
+    """Kennzahlen fuer die Woche ab `monday` (date). Abschnitte zaehlen nicht doppelt."""
+    from datetime import timedelta as _td
+    a, b = monday.strftime("%Y-%m-%d"), (monday + _td(days=7)).strftime("%Y-%m-%d")
+    con = db_init()
+    rows = con.execute("SELECT id, mode, started, duration_s, cost, loot, COALESCE(loot_mu, loot), kills, globals, "
+                       "hofs, name, summary, claims FROM sessions WHERE COALESCE(is_segment,0)=0 AND started>=? "
+                       "AND started<? ORDER BY started", (a, b)).fetchall()
+    hist = con.execute("SELECT ts, tt, mu FROM inv_history WHERE ts>=? AND ts<? ORDER BY ts", (a, b)).fetchall()
+    con.close()
+    rep = {"sessions": [], "modes": {}, "days": [0.0] * 7, "skills": Counter(), "tot": Counter(), "inv": None,
+           "missions": 0}
+    try:
+        con2 = prog_db()
+        rep["missions"] = con2.execute("SELECT COUNT(*) FROM missions WHERE ev='fertig' AND ts>=? AND ts<?",
+                                       (a, b)).fetchone()[0]
+        con2.close()
+    except sqlite3.Error:
+        pass
+    for sid, mode, st, dur, cost, loot, mu, kills, gl, hof, name, sm, claims in rows:
+        cost, loot, mu = cost or 0.0, loot or 0.0, mu or 0.0
+        r = {"id": sid, "mode": mode or "?", "started": st, "dur": dur or 0.0, "cost": cost, "loot": loot, "mu": mu,
+             "profit": loot - cost, "name": name or "", "kills": kills or 0, "globals": gl or 0, "hofs": hof or 0,
+             "claims": claims or 0}
+        rep["sessions"].append(r)
+        m = rep["modes"].setdefault(r["mode"], Counter())
+        for k in ("dur", "cost", "loot", "mu", "kills", "globals", "claims"):
+            m[k] += r[k]
+            rep["tot"][k] += r[k]
+        m["n"] += 1
+        rep["tot"]["n"] += 1
+        try:
+            rep["days"][datetime.strptime(st[:10], "%Y-%m-%d").weekday()] += r["profit"]
+        except ValueError:
+            pass
+        try:
+            for k, v in (json.loads(sm or "{}").get("skills") or {}).items():
+                rep["skills"][k] += v
+        except (ValueError, TypeError):
+            pass
+    if hist:
+        rep["inv"] = (hist[0][1], hist[-1][1], hist[0][2], hist[-1][2])
+    return rep
+
+
+def mob_recommend(loadout=None, min_kills=5):
+    """Mobs nach Return und Skill je PED. -> Liste dicts (nur Mobs mit min. min_kills Kills und Kosten)."""
+    con = mob_db()
+    q = ("SELECT mob, COUNT(*), SUM(loot_tt), SUM(loot_mu), SUM(cost), SUM(skill), MAX(loot_tt) FROM mob_kills "
+         + ("WHERE loadout=? " if loadout else "") + "GROUP BY mob")
+    rows = con.execute(q, (loadout,) if loadout else ()).fetchall()
+    con.close()
+    out = []
+    for mob, n, tt, mu, cost, sk, best in rows:
+        if not mob or n < min_kills or not cost or not mob_name_plausible(mob):
+            continue
+        out.append({"mob": mob, "kills": n, "ret_tt": tt / cost * 100, "ret_mu": (mu or tt) / cost * 100,
+                    "skill100": (sk or 0) / cost * 100, "cost_kill": cost / n, "loot_kill": (mu or tt) / n,
+                    "best": best or 0, "sure": "hoch" if n >= 50 else ("mittel" if n >= 15 else "gering")})
+    return out
+
+
+def activity_report():
+    """Auswertung je Taetigkeit (Modus) und je Waffe/Werkzeug; Ernte als Zusatz-Zeilen."""
+    con = mob_db()
+    rows = con.execute("SELECT mode, duration_s, cost, loot, summary FROM sessions WHERE COALESCE(is_segment,0)=0").fetchall()
+    con.close()
+    modes, tools, harv = {}, {}, {}
+    for mode, dur, cost, loot, sm_ in rows:
+        m = modes.setdefault(mode or "?", {"n": 0, "dur": 0.0, "cost": 0.0, "loot": 0.0})
+        m["n"] += 1; m["dur"] += dur or 0; m["cost"] += cost or 0; m["loot"] += loot or 0
+        try:
+            sm = json.loads(sm_ or "{}")
+        except json.JSONDecodeError:
+            continue
+        for name, b in (sm.get("by_loadout") or {}).items():
+            t = tools.setdefault((mode or "?", name), {"act": 0, "cost": 0.0, "loot": 0.0})
+            t["act"] += b.get("actions", 0) or 0; t["cost"] += b.get("cost", 0) or 0; t["loot"] += b.get("loot", 0) or 0
+        h = sm.get("harv") or {}
+        if h.get("att"):
+            k = h.get("lo") or "(Harvester unbekannt)"
+            t = harv.setdefault(k, {"att": 0, "fail": 0, "cost": 0.0, "loot": 0.0})
+            t["att"] += h["att"]; t["fail"] += h.get("fail", 0); t["cost"] += h.get("cost", 0); t["loot"] += h.get("loot", 0)
+    return modes, tools, harv
+
+
+def weapon_compare(mob=None, live=None, los=None):
+    """Waffen-/Loadout-Vergleich (nur Hunting). Kills, Return, Skill aus der Mob-Datenbank (filterbar nach Mob);
+    Treffer, Schaden, DPP aus den Sessions (by_loadout, ab Version 1.2 gespeichert; nicht nach Mob filterbar)."""
+    los = los or {}
+    out = {}
+    con = mob_db()
+    q_ = ("SELECT loadout, COUNT(*), SUM(loot_tt), SUM(loot_mu), SUM(cost), SUM(skill) FROM mob_kills "
+          + ("WHERE mob=? " if mob else "") + "GROUP BY loadout")
+    for lo, n, tt, mu, cost, sk in con.execute(q_, (mob,) if mob else ()):
+        if not lo:
+            continue
+        out[lo] = {"loadout": lo, "kills": n, "tt": tt or 0.0, "mu": (mu if mu is not None else tt) or 0.0,
+                   "kcost": cost or 0.0, "skill": sk or 0.0, "hits": 0, "misses": 0, "crits": 0, "dmg": 0.0,
+                   "wcost": 0.0, "actions": 0}
+    rows = con.execute("SELECT summary FROM sessions WHERE mode='Hunting' AND COALESCE(is_segment,0)=0").fetchall()
+    con.close()
+    bys = []
+    for (sm_,) in rows:
+        try:
+            bys.append((json.loads(sm_ or "{}").get("by_loadout") or {}))
+        except json.JSONDecodeError:
+            pass
+    if live is not None and live.ended is None and live.mode == "Hunting":
+        bys.append(live.by_loadout)
+    for by in bys:
+        for lo, b in by.items():
+            if not b.get("hits") and not b.get("misses"):
+                continue
+            if lo not in out:
+                if mob:
+                    continue
+                out[lo] = {"loadout": lo, "kills": 0, "tt": 0.0, "mu": 0.0, "kcost": 0.0, "skill": 0.0, "hits": 0,
+                           "misses": 0, "crits": 0, "dmg": 0.0, "wcost": 0.0, "actions": 0}
+            o = out[lo]
+            o["hits"] += b.get("hits", 0)
+            o["misses"] += b.get("misses", 0)
+            o["crits"] += b.get("crits", 0)
+            o["dmg"] += b.get("dmg", 0.0)
+            o["wcost"] += b.get("cost", 0.0)
+            o["actions"] += b.get("actions", 0)
+    res = []
+    for lo, o in out.items():
+        if lo in los and (los[lo].get("mode") or "Hunting") != "Hunting":
+            continue
+        n, kc = o["kills"], o["kcost"]
+        att = o["hits"] + o["misses"]
+        o["ret_tt"] = o["tt"] / kc * 100 if kc else None
+        o["ret_mu"] = o["mu"] / kc * 100 if kc else None
+        o["cost_kill"] = kc / n if n else None
+        o["loot_kill"] = o["mu"] / n if n else None
+        o["skill100"] = o["skill"] / kc * 100 if kc else None
+        o["hit_rate"] = o["hits"] / att * 100 if att >= 10 else None
+        o["crit_rate"] = o["crits"] / o["hits"] * 100 if o["hits"] >= 10 else None
+        o["dmg_hit"] = o["dmg"] / o["hits"] if o["hits"] else None
+        o["dpp"] = o["dmg"] / (o["wcost"] * 100) if o["wcost"] > 0 and o["hits"] >= 10 else None
+        o["sure"] = "hoch" if n >= 50 else ("mittel" if n >= 15 else "gering")
+        res.append(o)
+    res.sort(key=lambda o: -(o["kills"] or 0))
+    return res
+
+
 def mob_drops(mob):
     """Drop-Tabelle: Item, Kills mit Drop, Summe Menge, Summe TT, Kills gesamt."""
     con = mob_db()
@@ -1558,12 +1954,100 @@ def mob_skills(mob):
     return rows
 
 
+# ----------------------------------------------------------------- Gemeinsame Mob-Datenbank
+COMMUNITY_URL = "https://raw.githubusercontent.com/Paxhou/entropia-tracker-from-pax/main/mob_datenbank.json"
+COMMUNITY_CACHE = APP_DIR / "community_mobs.json"      # von GitHub geladen
+COMMUNITY_FILE = APP_DIR / "mob_datenbank.json"         # beim Sammeln (Import) entstehende Datei zum Veroeffentlichen
+
+
+def mob_export_part():
+    """Eigene Mob-Daten anonym zusammengefasst: {mob: {kills, tt, cost, skill, best, drops{item:[k,q,tt]}, skills}}"""
+    con = mob_db()
+    out = {}
+    for mob, n, tt, cost, sk, best in con.execute(
+            "SELECT mob, COUNT(*), SUM(loot_tt), SUM(cost), SUM(skill), MAX(loot_tt) FROM mob_kills GROUP BY mob"):
+        if not mob or not mob_name_plausible(mob):
+            continue
+        out[mob] = {"kills": n, "tt": round(tt or 0, 5), "cost": round(cost or 0, 5), "skill": round(sk or 0, 5),
+                    "best": round(best or 0, 5), "drops": {}, "skills": {}}
+    for mob, item, kc, qs, tts in con.execute(
+            "SELECT k.mob, l.item, COUNT(DISTINCT l.kill_id), SUM(l.qty), SUM(l.tt) FROM mob_loot l "
+            "JOIN mob_kills k ON k.id=l.kill_id GROUP BY k.mob, l.item"):
+        if mob in out:
+            out[mob]["drops"][item] = [kc, round(qs or 0, 3), round(tts or 0, 5)]
+    for mob, sk, amt in con.execute("SELECT k.mob, s.skill, SUM(s.amount) FROM mob_skill s "
+                                    "JOIN mob_kills k ON k.id=s.kill_id GROUP BY k.mob, s.skill"):
+        if mob in out:
+            out[mob]["skills"][sk] = round(amt or 0, 5)
+    con.close()
+    return out
+
+
+def community_load(path):
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) and isinstance(d.get("parts"), dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def community_merge(base, part_id, part_mobs, updated=None):
+    """Beitrag eines Spielers (anonyme ID) einsetzen bzw. ersetzen."""
+    base = base or {"version": 1, "parts": {}}
+    base["parts"][part_id] = {"updated": updated or datetime.now().strftime("%Y-%m-%d %H:%M"), "mobs": part_mobs}
+    base["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    return base
+
+
+def community_sum(parts, exclude=()):
+    """Alle Beitraege zusammenrechnen -> {mob: aggregat} + Anzahl Spieler."""
+    tot, who = {}, set()
+    for pid, p in (parts or {}).items():
+        if pid in exclude:
+            continue
+        for mob, a in (p.get("mobs") or {}).items():
+            who.add(pid)
+            t = tot.setdefault(mob, {"kills": 0, "tt": 0.0, "cost": 0.0, "skill": 0.0, "best": 0.0, "drops": {},
+                                     "skills": {}, "players": 0})
+            t["players"] += 1
+            for k in ("kills", "tt", "cost", "skill"):
+                t[k] += a.get(k) or 0
+            t["best"] = max(t["best"], a.get("best") or 0)
+            for it, (kc, q, tt) in (a.get("drops") or {}).items():
+                d = t["drops"].setdefault(it, [0, 0.0, 0.0])
+                d[0] += kc
+                d[1] += q
+                d[2] += tt
+            for sk, v in (a.get("skills") or {}).items():
+                t["skills"][sk] = t["skills"].get(sk, 0.0) + v
+    return tot, len(who)
+
+
+def sweat_stats(max_gap=45.0):
+    """Swunt je Mob: Pulls, Flaschen, Swunt-Zeit (Abstaende < max_gap s zwischen Pulls am selben Mob)."""
+    con = mob_db()
+    rows = con.execute("SELECT ts, session, mob, qty FROM sweat_log ORDER BY session, ts").fetchall()
+    con.close()
+    out, prev = {}, None
+    for ts, ses, mob, qty in rows:
+        mob = mob or "(unbekannt)"
+        a = out.setdefault(mob, {"pulls": 0, "bottles": 0.0, "secs": 0.0, "best": 0.0})
+        a["pulls"] += 1
+        a["bottles"] += qty or 0
+        a["best"] = max(a["best"], qty or 0)
+        if prev and prev[1] == ses and prev[2] == mob and 0 < ts - prev[0] < max_gap:
+            a["secs"] += ts - prev[0]
+        prev = (ts, ses, mob)
+    return out
+
+
 def mob_rename(old, new, kill_ids=None):
     con = mob_db()
     if kill_ids:
         con.executemany("UPDATE mob_kills SET mob=? WHERE id=?", [(new, i) for i in kill_ids])
     else:
         con.execute("UPDATE mob_kills SET mob=? WHERE mob=?", (new, old))
+        con.execute("UPDATE sweat_log SET mob=? WHERE mob=?", (new, old))
     con.commit()
     con.close()
 
@@ -1575,6 +2059,151 @@ def mob_delete(mob):
     con.execute("DELETE FROM mob_kills WHERE mob=?", (mob,))
     con.commit()
     con.close()
+
+
+MISSION_RE = re.compile(r"\[System\] \[\] (New Mission received|Mission updated|Mission completed) \((.+)\)\s*$")
+TIER_RE = re.compile(r"\[System\] \[\] Your (.+?) has reached tier ([\d.]+)\s*$")
+MISSION_EV = {"New Mission received": "neu", "Mission updated": "update", "Mission completed": "fertig"}
+
+
+def sales_profit_between(t0, t1):
+    """Verkaufsgewinn (Erlös - TT-Wert) aus dem Inventar fuer Verkaeufe zwischen zwei Zeitstempeln (epoch)."""
+    try:
+        a = datetime.fromtimestamp(t0).strftime("%Y-%m-%d %H:%M:%S")
+        b = datetime.fromtimestamp(t1).strftime("%Y-%m-%d %H:%M:%S")
+        con = db_init()
+        r = con.execute("SELECT COALESCE(SUM(price - tt), 0) FROM sales WHERE ts>=? AND ts<=?", (a, b)).fetchone()
+        con.close()
+        return float(r[0] or 0.0)
+    except (sqlite3.Error, ValueError, OSError):
+        return 0.0
+
+
+def prog_db():
+    con = db_init()
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS missions(ts TEXT, name TEXT, ev TEXT, UNIQUE(ts, name, ev));
+        CREATE TABLE IF NOT EXISTS item_tiers(ts TEXT, item TEXT, tier REAL, UNIQUE(ts, item, tier));""")
+    return con
+
+
+def prog_parse(line):
+    """-> ("m", ts, name, ev) | ("t", ts, item, tier) | None"""
+    if "Mission" in line:
+        m = MISSION_RE.search(line)
+        if m:
+            return "m", line[:19], m.group(2).strip(), MISSION_EV[m.group(1)]
+    elif "reached tier" in line:
+        m = TIER_RE.search(line)
+        if m:
+            try:
+                return "t", line[:19], " ".join(m.group(1).split()), float(m.group(2))
+            except ValueError:
+                return None
+    return None
+
+
+def prog_record(line):
+    r = prog_parse(line)
+    if not r:
+        return None
+    try:
+        con = prog_db()
+        if r[0] == "m":
+            con.execute("INSERT OR IGNORE INTO missions VALUES(?,?,?)", r[1:])
+        else:
+            con.execute("INSERT OR IGNORE INTO item_tiers VALUES(?,?,?)", r[1:])
+        con.commit()
+        con.close()
+    except sqlite3.Error:
+        return None
+    return r
+
+
+def prog_backfill(path):
+    """Missionen und Item-Tiers aus dem kompletten chat.log nachtragen (nur fehlende). -> (missionen, tiers)"""
+    ms, ts = [], []
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                if b"Mission" in raw or b"reached tier" in raw:
+                    r = prog_parse(raw.decode("utf-8", "replace").rstrip("\r\n"))
+                    if r:
+                        (ms if r[0] == "m" else ts).append(r[1:])
+    except OSError:
+        return 0, 0
+    con = prog_db()
+    a = con.total_changes
+    con.executemany("INSERT OR IGNORE INTO missions VALUES(?,?,?)", ms)
+    b = con.total_changes
+    con.executemany("INSERT OR IGNORE INTO item_tiers VALUES(?,?,?)", ts)
+    c = con.total_changes
+    con.commit()
+    con.close()
+    return b - a, c - b
+
+
+def prog_missions(day=None):
+    """-> dict: today (Liste (name, ts) heute erledigt), active [(name, letzter ts, ev)], done [(name, anzahl, letzter ts)]"""
+    day = day or datetime.utcnow().strftime("%Y-%m-%d")
+    con = prog_db()
+    rows = con.execute("SELECT ts, name, ev FROM missions ORDER BY ts").fetchall()
+    con.close()
+    last, done = {}, {}
+    today = []
+    for ts, name, ev in rows:
+        last[name] = (ts, ev)
+        if ev == "fertig":
+            d = done.setdefault(name, [0, ts])
+            d[0] += 1
+            d[1] = ts
+            if ts[:10] == day:
+                today.append((name, ts))
+    lim = (datetime.utcnow() - __import__("datetime").timedelta(days=30)).strftime("%Y-%m-%d")
+    # Daily Challenges: "Daily Hunting Challenge 1: Igni" wird durch die naechste
+    # "Daily Hunting Challenge Category 1"-Abschlussmeldung erledigt
+    cat_done = {}
+    for ts, name, ev in rows:
+        if ev == "fertig":
+            mc = re.match(r"^(Daily \w+ Challenge) Category (\d+)$", name)
+            if mc:
+                cat_done.setdefault((mc.group(1), mc.group(2)), []).append(ts)
+
+    def closed(n, t):
+        md = re.match(r"^(Daily \w+ Challenge) (\d+): ", n)
+        return bool(md) and any(x > t for x in cat_done.get((md.group(1), md.group(2)), ()))
+    active = sorted(((n, t, e) for n, (t, e) in last.items() if e != "fertig" and t >= lim and not closed(n, t)),
+                    key=lambda r: r[1], reverse=True)
+    done_l = sorted(((n, c, t) for n, (c, t) in done.items()), key=lambda r: r[2], reverse=True)
+    return {"today": today, "active": active, "done": done_l, "day": day}
+
+
+def prog_tiers():
+    """-> [(item, aktueller tier, letzter ts, tier-ups 7 Tage, tier pro Tag, erste ts)] neueste zuerst"""
+    con = prog_db()
+    rows = con.execute("SELECT item, ts, tier FROM item_tiers ORDER BY item, ts").fetchall()
+    con.close()
+    by = {}
+    for it, ts, tier in rows:
+        by.setdefault(it, []).append((ts, tier))
+    lim = (datetime.utcnow() - __import__("datetime").timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    out = []
+    for it, pts in by.items():
+        cur = max(t for _ts, t in pts)
+        last_ts = pts[-1][0]
+        ups7 = sum(1 for ts, _t in pts if ts >= lim)
+        rate = None
+        try:
+            d0 = datetime.strptime(pts[0][0], "%Y-%m-%d %H:%M:%S")
+            d1 = datetime.strptime(last_ts, "%Y-%m-%d %H:%M:%S")
+            days = (d1 - d0).total_seconds() / 86400
+            if days >= 0.5 and len(pts) >= 3:
+                rate = (cur - min(t for _ts, t in pts)) / days
+        except ValueError:
+            pass
+        out.append((it, cur, last_ts, ups7, rate, pts[0][0]))
+    out.sort(key=lambda r: r[2], reverse=True)
+    return out
 
 
 def mob_names_from_log(path, limit_bytes=60_000_000):
@@ -1825,12 +2454,71 @@ def item_cost_ped(it):
 EXTRACT_SLOT = "Extraktor"
 
 
+AUTO_COSTS = {"armor": 0.0, "heal": 0.0, "armor_name": "", "fap_name": ""}   # automatisch erkannt (PED)
+ARMOR_TYPES = ("impact", "cut", "stab", "penetration", "shrapnel", "burn", "cold", "acid", "electric")
+ARMOR_FALLBACK = {   # falls Nexus nicht erreichbar ist (Werte von entropianexus.com)
+    "frontier, adjusted": {"dur": 20000.0, "max_decay": 0.88,
+                           "def": {"impact": 5, "cut": 4, "stab": 4, "penetration": 4, "burn": 5}},
+}
+
+
+def armor_set_from_text(text):
+    """'... (Frontier Armor Set, Adjusted)' -> 'Frontier, Adjusted'"""
+    m = re.search(r"\(([^()]*?) Armor Set(,[^()]*)?\)\s*$", text or "")
+    if not m:
+        return None
+    return (m.group(1).strip() + (m.group(2) or "")).strip()
+
+
+def armor_info_from_row(row):
+    """Nexus-Ruestungsset -> {'dur', 'max_decay' (PEC), 'def': {typ: wert}} (Feldnamen tolerant)."""
+    f = ItemDB._flat(row)
+    dur = next((v for k, v in f.items() if k.split(".")[-1] == "durability"), None)
+    mx = next((v for k, v in f.items() if "maxdecay" in k.replace("_", "").replace(" ", "")), None)
+    if mx is None:
+        mx = next((v for k, v in f.items() if k.split(".")[-1] in ("decay", "maximumdecay")), None)
+    dfn = {}
+    for k, v in f.items():
+        last = k.split(".")[-1]
+        if last in ARMOR_TYPES and isinstance(v, (int, float)) and ("defen" in k or "protect" in k):
+            dfn[last] = float(v)
+    if not dfn:
+        for k, v in f.items():
+            last = k.split(".")[-1]
+            if last in ARMOR_TYPES and isinstance(v, (int, float)):
+                dfn[last] = float(v)
+    if not dur or not dfn:
+        return None
+    return {"dur": float(dur), "max_decay": float(mx) if mx else None, "def": dfn}
+
+
+def armor_decay_per_hit(info):
+    """Geschaetzter Ruestungs-Decay pro erlittenem Treffer in PED.
+    Formel (Forschung der Community): Decay(PEC) = [a * dmg^1.75 + 0.05 * dmg] * (1 - Haltbarkeit/100000),
+    a = 0.003 (Haltbarkeit < 10000) bzw. 0.0015 * (3 - Haltbarkeit/10000). Absorbiert pro Treffer wird
+    geschaetzt: ein Treffer hat meist ~2 Schadensarten -> 2x mittlerer Schutz (max. Gesamtschutz),
+    gedeckelt auf den Nexus-Hoechstwert 'Maximum Decay'."""
+    if not info:
+        return 0.0
+    vals = [v for v in info["def"].values() if v > 0]
+    if not vals:
+        return 0.0
+    dmg = min(sum(vals), 2 * sum(vals) / len(vals))
+    dur = info["dur"]
+    a = 0.003 if dur < 10000 else 0.0015 * max(0.0, 3 - dur / 10000)
+    pec = (a * dmg ** 1.75 + 0.05 * dmg) * max(0.0, 1 - dur / 100000)
+    if info.get("max_decay"):
+        pec = min(pec, info["max_decay"])
+    return round(pec / 100, 6)
+
+
 def loadout_costs(lo):
     """-> (Kosten pro Aktion, pro Heilung, pro erlittenem Treffer) in PED.
-    Der Extraktor zaehlt NICHT pro Drop, sondern pro Abbau (siehe loadout_extract_cost)."""
+    Der Extraktor zaehlt NICHT pro Drop, sondern pro Abbau (siehe loadout_extract_cost).
+    Ohne Ruestung/FAP im Loadout gelten die automatisch erkannten Werte (AUTO_COSTS)."""
     items = lo.get("items", [])
-    heal = sum(item_cost_ped(i) for i in items if i.get("slot") == HEAL_SLOT)
-    armor = sum(item_cost_ped(i) for i in items if i.get("slot") == ARMOR_SLOT)
+    heal = sum(item_cost_ped(i) for i in items if i.get("slot") == HEAL_SLOT) or AUTO_COSTS["heal"]
+    armor = sum(item_cost_ped(i) for i in items if i.get("slot") == ARMOR_SLOT) or AUTO_COSTS["armor"]
     action = sum(item_cost_ped(i) for i in items if i.get("slot") not in (HEAL_SLOT, ARMOR_SLOT, EXTRACT_SLOT)
                  and not (lo.get("mode") == "Mining" and "survey probe" in (i.get("name") or "").lower()))
     return action, heal, armor
@@ -4085,7 +4773,7 @@ def ripcraze_download(planet):
 
 # ----------------------------------------------------------------- Sprache (Deutsch / English)
 APP_NAME = "Entropia Tracker from Pax"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 GITHUB_REPO = "Paxhou/entropia-tracker-from-pax"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
@@ -4094,19 +4782,73 @@ def _ver_tuple(v):
     return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4]) or (0,)
 
 
-def check_latest_release(timeout=8):
-    """Neueste Release-Version von GitHub (oder None)."""
+def latest_release_info(timeout=8):
+    """Neueste Release von GitHub -> {'tag', 'exe_url', 'exe_size'} oder None."""
     try:
         req = urllib.request.Request(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
                                      headers={"User-Agent": APP_NAME, "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read().decode("utf-8"))
-        tag = d.get("tag_name") or ""
-        if tag and _ver_tuple(tag) > _ver_tuple(APP_VERSION):
-            return tag
     except Exception:
-        pass
+        return None
+    exe = next((a for a in d.get("assets") or [] if (a.get("name") or "").lower().endswith(".exe")), None)
+    return {"tag": d.get("tag_name") or "", "exe_url": (exe or {}).get("browser_download_url"),
+            "exe_size": (exe or {}).get("size") or 0}
+
+
+def check_latest_release(timeout=8):
+    """Neuere Release-Version als die laufende? -> Tag oder None."""
+    info = latest_release_info(timeout)
+    if info and info["tag"] and _ver_tuple(info["tag"]) > _ver_tuple(APP_VERSION):
+        return info["tag"]
     return None
+
+
+def download_update(progress=None):
+    """Neue Version herunterladen. exe-Version: '<exe>.neu' neben die exe; Python-Version: neue .py pruefen
+    und direkt ersetzen (der Tracker startet dann von selbst neu). -> (ok, meldung, pfad_der_neuen_exe|None)"""
+    info = latest_release_info(15)
+    if not info or not info["tag"]:
+        return False, "GitHub nicht erreichbar", None
+    if _ver_tuple(info["tag"]) <= _ver_tuple(APP_VERSION):
+        return False, "Du hast schon die neueste Version", None
+    if FROZEN:
+        if not info["exe_url"]:
+            return False, "In der neuen Version fehlt die .exe", None
+        url, dst = info["exe_url"], Path(sys.executable).with_suffix(".neu")
+    else:
+        url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{info['tag']}/entropia_tracker.py"
+        dst = APP_DIR / "entropia_tracker.py.neu"
+    req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
+    with urllib.request.urlopen(req, timeout=60) as r, open(dst, "wb") as f:
+        total = int(r.headers.get("Content-Length") or info.get("exe_size") or 0)
+        done = 0
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress and total:
+                progress(done / total)
+    data_ok = dst.stat().st_size > (1_000_000 if FROZEN else 100_000)
+    if FROZEN:
+        with open(dst, "rb") as f:
+            data_ok = data_ok and f.read(2) == b"MZ"
+    else:
+        try:
+            import py_compile
+            py_compile.compile(str(dst), doraise=True, cfile=str(dst) + "c")
+            Path(str(dst) + "c").unlink(missing_ok=True)
+        except Exception:
+            data_ok = False
+    if not data_ok:
+        dst.unlink(missing_ok=True)
+        return False, "Download beschädigt – bitte später nochmal", None
+    if not FROZEN:
+        os.replace(dst, Path(__file__).resolve())
+        return True, f"Update {info['tag']} installiert – Tracker startet neu", None
+    return True, f"Update {info['tag']} geladen – Tracker startet neu", dst
 LANG = "de"
 I18N_EN = {
 # Navigation / Seiten
@@ -4312,21 +5054,532 @@ I18N_EN = {
 'Instanz/Höhle erkannt – Position wird nicht auf die Planetenkarte übertragen': 'Instance/cave detected – position is not put on the planet map',
 'Return TT': 'Return TT',
 'Return MU': 'Return MU',
+'Rüstung / FAP (automatisch)': 'Armor / FAP (automatic)',
+'Zurücksetzen': 'Reset',
+'Wird erkannt, sobald du die Rüstung anziehst bzw. den FAP in die Hand nimmst.': 'Detected when you put on the armor or hold the FAP.',
+'Eigene Werte im Loadout haben Vorrang.': 'Own values in the loadout take priority.',
+'Rüstung erkannt': 'Armor detected',
+'FAP erkannt': 'FAP detected',
+'PEC pro Treffer': 'PEC per hit',
+'PEC pro Heilung': 'PEC per heal',
+'PEC/Treffer': 'PEC/hit',
+'PEC/Heilung': 'PEC/heal',
+'letztes': 'last',
+'noch keins': 'none yet',
+'täglich automatisch, 7 Tage': 'daily automatic, 7 days',
+'Jetzt sichern': 'Back up now',
+'Backup gespeichert': 'Backup saved',
+'Backup fehlgeschlagen – siehe fehler.log': 'Backup failed – see fehler.log',
+'Stop-Loss / Gewinn-Ziel': 'Stop-loss / profit target',
+'Warnen bei Verlust ab': 'Warn at loss of',
+'PED   ·   Ziel-Gewinn': 'PED   ·   profit target',
+'PED   (0 = aus, je Session, gerechnet in TT)': 'PED   (0 = off, per session, in TT)',
+'Stop-Loss erreicht': 'Stop-loss reached',
+'Gewinn-Ziel erreicht': 'Profit target reached',
+'Rüstung: aus (kommt später)': 'Armor: off (coming later)',
+'📦 Fehlerbericht erstellen': '📦 Create bug report',
+'Fehlerbericht erstellt': 'Bug report created',
+'diese Datei per Discord an Pax schicken': 'send this file to Pax via Discord',
+'Fehlerbericht fehlgeschlagen': 'Bug report failed',
+'jetzt installieren': 'install now',
+'⬇ Lade Update …': '⬇ Downloading update …',
+'GitHub nicht erreichbar': 'GitHub not reachable',
+'Du hast schon die neueste Version': 'You already have the latest version',
+'In der neuen Version fehlt die .exe': 'The new version has no .exe',
+'Download beschädigt – bitte später nochmal': 'Download damaged – please try again later',
+'Tracker startet neu': 'tracker restarts',
+'Update fehlgeschlagen': 'Update failed',
+'Meine Daten': 'My data',
+'Community': 'Community',
+'Beides': 'Both',
+'⇩ Beiträge einsammeln': '⇩ Collect contributions',
+'⇪ Meine Mob-Daten exportieren': '⇪ Export my mob data',
+'Spieler': 'players',
+'Mob-Daten exportiert': 'Mob data exported',
+'per Discord an Pax schicken': 'send to Pax via Discord',
+'Mob-Daten von Testern einsammeln': 'Collect mob data from testers',
+'Community = Daten aller Tester (anonym). Kommt mit jedem Update neu.': 'Community = data of all testers (anonymous). Refreshed with every update.',
+'Noch keine Community-Daten. Sie kommen mit dem nächsten Update von GitHub.': 'No community data yet. It comes with the next update from GitHub.',
+'Reparatur': 'Repair',
+'Bald leer': 'Almost empty',
+'bald reparieren': 'repair soon',
+'Ersatz besorgen, (L) kann nicht repariert werden': 'get a replacement, (L) cannot be repaired',
+'geschätzt seit Konto-Import': 'estimated since account import',
+'noch ca.': 'approx.',
+'Kill-Verlauf': 'Kill timeline',
+'Start': 'Start',
+'Für diese Session gibt es noch keinen Kill-Verlauf – wird ab jetzt bei jeder Session gespeichert.': 'No kill timeline for this session yet – saved for every session from now on.',
+'Punkt = Loot eines Kills ÷ Kosten seit dem Kill davor (grün ≥ 1×, rot < 1×) · blaue Linie = laufender Return · ★ = Global · Farbflächen = Loadout-Abschnitte': 'Dot = loot of a kill ÷ cost since the previous kill (green ≥ 1×, red < 1×) · blue line = running return · ★ = global · coloured areas = loadout segments',
+'💧 Swunten – bester Mob': '💧 Sweating – best mob',
+'Flaschen': 'Bottles',
+'Ø/Pull': 'Avg/pull',
+'Flaschen/h = nur die Zeit, in der du an diesem Mob geschwitzt hast (Pausen > 45 s zählen nicht). Wird ab jetzt bei jedem Pull mitgeschrieben.': "Bottles/h = only the time you sweated this mob (breaks > 45 s don't count). Recorded for every pull from now on.",
+'Konto-Import – wirklich?': 'Account import – really?',
+'Trotzdem importieren?': 'Import anyway?',
+'🎯 Welcher Mob lohnt sich?': '🎯 Which mob pays off?',
+'Skill/100 PED': 'Skill/100 PED',
+'Kosten/Kill': 'Cost/kill',
+'Loot/Kill': 'Loot/kill',
+'Sicherheit': 'Confidence',
+'hoch': 'high',
+'mittel': 'medium',
+'gering': 'low',
+'Noch zu wenige Kills mit diesem Loadout.': 'Not enough kills with this loadout yet.',
+'Empfehlung': 'Recommendation',
+'Nur Mobs mit mind. 5 Kills. Sicherheit: gering < 15, mittel < 50, hoch ab 50 Kills. Beides = Return + Skill gleich gewichtet.': 'Only mobs with at least 5 kills. Confidence: low < 15, medium < 50, high from 50 kills. Both = return + skill weighted equally.',
+'🗓  WOCHE': '🗓  WEEK',
+'Diese Woche': 'This week',
+'In dieser Woche gibt es noch keine gespeicherten Sessions.': 'No saved sessions this week yet.',
+'Spielzeit': 'Play time',
+'Nach Tätigkeit': 'By activity',
+'Tätigkeit': 'Activity',
+'Gewinn je Tag (TT)': 'Profit per day (TT)',
+'Beste & schlechteste Session': 'Best & worst session',
+'Schlechteste': 'Worst',
+'Top-Skills der Woche': 'Top skills of the week',
+'Mining-Claims': 'Mining claims',
+'Inventarwert (TT)': 'Inventory value (TT)',
+'Umgewandelt': 'Converted',
+'aus dieser Session, wird beim Speichern abgezogen': 'from this session, deducted when saved',
+'Waffe beim Treffer erkannt': 'Weapon detected on hit',
+'Schuss nachträglich zugeordnet': 'shots reassigned',
 }
 
+_EN_ADD = {
+    " · Verkäufe ": " · sales ",
+    "Code-Backup auf dem Desktop: ": "Code backup on the desktop: ",
+    "Ernte (Zusatz)": "Harvest (add-on)",
+    "noch ": "still ",
+    " im Inventar": " in inventory",
+    "Verkäufe minus alle Kosten": "sales minus all costs",
+    "Universal Ammo (nicht realisiert)": "Universal Ammo (not realized)",
+    "Details je Werkzeug ›": "Details per tool ›",
+    "ERNTE (ZUSATZ)": "HARVEST (ADD-ON)",
+    " Versuche": " attempts",
+    "ÜBERSICHT": "OVERVIEW",
+    "AUSWERTUNG": "ANALYSIS",
+    "AUSRÜSTUNG": "EQUIPMENT",
+    "TÄTIGKEITEN": "ACTIVITIES",
+    "MARKT": "MARKET",
+    "SYSTEM": "SYSTEM",
+    "Auswertung je Tätigkeit": "Report by activity",
+    "📊 AUSWERTUNG JE TÄTIGKEIT UND WERKZEUG": "📊 REPORT BY ACTIVITY AND TOOL",
+    "Tätigkeit / Werkzeug": "Activity / tool",
+    "Ernte (Zusatz in allen Sessions)": "Harvest (add-on in all sessions)",
+    "Loot/Return je Werkzeug = TT-Loot, der während seiner Nutzung anfiel; Ernte ab dieser Version.": "Loot/return per tool = TT loot received while it was in use; harvest from this version on.",
+    "Ernte-Return": "Harvest return",
+    "Harvester aktiv: ": "Harvester active: ",
+    " – Ernte wird als Zusatzspalte mitgezählt": " – harvest is counted as an extra column",
+    "Harvester": "Harvester",
+    "\nErnte: ": "\nHarvest: ",
+    " Versuche, ": " attempts, ",
+    " Treffer (": " hits (",
+    "  ·  Wert ": "  ·  value ",
+    "  ·  Return ": "  ·  return ",
+    " Treffer  ·  Wert ": " hits  ·  value ",
+    "Space": "Space", "Harvesting": "Harvesting", "Handel": "Trading",
+    "Raumschiff": "Spaceship",
+    "Ernte: leer": "Harvest: empty",
+    "Auktion erstellt": "Auction created",
+    "Versuche ": "Attempts ",
+    "  ·  Treffer ": "  ·  Hits ",
+    "  ·  leer ": "  ·  empty ",
+    "Trades ": "Trades ",
+    "  ·  Auktionen ": "  ·  Auctions ",
+    "Verkaufsgewinn (Inventar) ": "Sales profit (inventory) ",
+    "Ernte-Quote": "Harvest rate",
+    "Auktionen": "Auctions",
+    "Verkaufsgewinn": "Sales profit",
+    "ERNTE": "HARVEST", "AUKT": "AUCT", "VK-GEWINN": "SALES PROFIT",
+    "Versuch": "Attempt",
+    "Missionen erledigt": "Missions completed",
+    "🏅  MISSIONEN": "🏅  MISSIONS",
+    "MISSIONEN": "MISSIONS",
+    "Heute erledigt: ": "Completed today: ",
+    " Mission(en)": " mission(s)",
+    "⟳ Aus chat.log nachtragen": "⟳ Import from chat.log",
+    "Lese Missionen und Tiers aus dem chat.log …": "Reading missions and tiers from chat.log …",
+    "HEUTE ERLEDIGT": "COMPLETED TODAY",
+    "Heute noch keine Mission abgeschlossen.": "No mission completed today yet.",
+    "AKTIV / IN ARBEIT (letzte 30 Tage)": "ACTIVE / IN PROGRESS (last 30 days)",
+    "Mission": "Mission",
+    "Stand": "Status",
+    "Zuletzt": "Last",
+    "angenommen": "accepted",
+    "in Arbeit": "in progress",
+    "ERLEDIGT": "COMPLETED",
+    "Anzahl": "Count",
+    "Quelle: Missions-Meldungen im chat.log. Codex-Fortschritt schreibt das Spiel nicht ins Log.": "Source: mission messages in chat.log. The game does not write codex progress to the log.",
+    "ITEM-TIERS": "ITEM TIERS",
+    "Tier-Ups 7 Tage": "Tier-ups 7 days",
+    "Tier / Tag": "Tier / day",
+    "Grün = in den letzten 7 Tagen gestiegen. Tier / Tag = Zuwachs seit der ersten Meldung.": "Green = increased in the last 7 days. Tier / day = growth since the first message.",
+    "Missionen/Tiers aus dem chat.log übernommen: ": "Missions/tiers imported from chat.log: ",
+    " Missions-, ": " mission, ",
+    " Tier-Einträge": " tier entries",
+    " Skill pro 100 PED (Sicherheit ": " skill per 100 PED (confidence ",
+    "Waffen-Vergleich": "Weapon comparison",
+    "⚖ WAFFEN-VERGLEICH": "⚖ WEAPON COMPARISON",
+    "Alle Mobs": "All mobs",
+    "Return TT": "Return TT",
+    "Return MU": "Return MU",
+    "Kosten/Kill": "Cost/kill",
+    "Loot/Kill": "Loot/kill",
+    "Trefferquote": "Hit rate",
+    "Ø Schaden": "Ø damage",
+    "Sicherheit": "Confidence",
+    "gering": "low",
+    "mittel": "medium",
+    "hoch": "high",
+    "Bester Return: ": "Best return: ",
+    " % MU, ": " % MU, ",
+    " Kills, Sicherheit ": " kills, confidence ",
+    "Effizienteste Waffe: ": "Most efficient weapon: ",
+    "Noch zu wenig Daten – ab 5 Kills je Loadout gibt es eine Empfehlung.": "Not enough data yet – a recommendation appears from 5 kills per loadout.",
+    "Return, Kosten, Loot und Skill je Kill kommen aus der Mob-Datenbank (nach Mob gefiltert). Trefferquote, Crit, Schaden und DPP (Schaden pro PEC Waffenkosten) werden ab dieser Version je Loadout mitgeschrieben und gelten für alle Mobs. Sicherheit: gering < 15, mittel < 50, hoch ab 50 Kills.": "Return, cost, loot and skill per kill come from the mob database (filtered by mob). Hit rate, crit, damage and DPP (damage per PEC of weapon cost) are recorded per loadout from this version on and apply to all mobs. Confidence: low < 15, medium < 50, high from 50 kills.",
+    "wie zuvor": "as before",
+    "⇒ In anderen Mob": "⇒ Into other mob",
+    "In anderen Mob verschieben": "Move into another mob",
+    "Erst links einen oder mehrere Mobs markieren (Strg/Shift).": "First select one or more mobs on the left (Ctrl/Shift).",
+    "Alle Kills (mit Loot und Skills) von: ": "All kills (with loot and skills) of: ",
+    "verschieben nach (Mob wählen oder neuen Namen tippen)": "move to (choose a mob or type a new name)",
+    "⇒ Verschieben": "⇒ Move",
+    " Mob(s) nach „": " mob(s) moved to \"",
+    "“ verschoben": "\"",
+    "Items-Fehler": "Items error",
+    "Preis-Fehler": "Price error",
+    "Konnte die Karte nicht von ripcraze.com laden": "Could not load the map from ripcraze.com",
+    "Konnte die Map nicht von ripcraze.com laden": "Could not load the map from ripcraze.com",
+    "von": "of",
+    ") – Werte von Hand/Cache": ") – values from manual entry/cache",
+    "PED je Skillpunkt": "PED per skill point",
+    " Sessions": " sessions",
+    "↪ Kills umbuchen": "↪ Move kills",
+    "Kills umbuchen": "Move kills",
+    "Falsch erkannte Kills markieren (Strg/Shift = mehrere), Ziel-Mob wählen, umbuchen. Loot und Skills wandern mit.": "Select wrongly detected kills (Ctrl/Shift = several), choose the target mob, move them. Loot and skills move along.",
+    "Noch keine Kills mit Mob gespeichert.": "No kills with a mob saved yet.",
+    "Neuer Mob": "New mob",
+    "↪ Umbuchen": "↪ Move",
+    "Kills markieren und Ziel-Mob eintragen": "Select kills and enter the target mob",
+    " Kill(s) auf „": " kill(s) moved to \"",
+    "“ umgebucht": "\"",
+    '  Kosten pro gebrochenem Enhancer (TT + Markup)': '  Cost per broken enhancer (TT + markup)',
+    ' (Spielzeit unbekannt → nur Ganztags-Fische sicher)': ' (game time unknown → only all-day fish are certain)',
+    'Basis-Markup ohne Preis (%)': 'Base markup without price (%)',
+    'DPP (Schaden pro PEC)': 'DPP (damage per PEC)',
+    'ohne Loadout': 'no loadout',
+    '(ohne)': '(none)',
+    'Immer im Vordergrund': 'Always on top',
+    'Kill-Fenster (Sekunden)': 'Kill window (seconds)',
+    'Loot-Gruppen ohne Kill': 'Loot groups without a kill',
+    'Screenshot bei eigenem Global/HoF': 'Screenshot on own global/HoF',
+    'Stop-Loss / Ziel pro Session (PED)': 'Stop-loss / target per session (PED)',
+    'Sweat-Preis (PED pro 1000 Flaschen)': 'Sweat price (PED per 1000 bottles)',
+    'Ziel ausgewichen (Dodge)': 'Target dodged',
+    'Ziel entkommen (Evade)': 'Target evaded',
+    'pro Aktion (z. B. Sonde 0.05 PED)': 'per action (e.g. probe 0.05 PED)',
+    'pro Heilung': 'per heal',
+    'pro erlittenem Treffer': 'per hit taken',
+    'Ø Flaschen pro Pull': 'Ø bottles per pull',
+    'Ø PRO CLAIM': 'Ø PER CLAIM',
+    'Datenbank: Antwort ohne Treffer': 'Database: response without hits',
+    'OCR nur unter Windows': 'OCR only on Windows',
+    'ohne Session': 'no session',
+    ' · verdichtet automatisch bei Funden': ' · densifies automatically at finds',
+    'Start X (ohne Position)': 'Start X (without position)',
+    'Spielkarte übernehmen': 'Apply game map',
+    'Stop-Loss erreicht': 'Stop-loss reached',
+    'Gewinn-Ziel erreicht': 'Profit target reached',
+    'Diese Session liegt ': 'This session is ',
+    ' PED im Minus (Limit ': ' PED in the red (limit ',
+    'Kein TT-Wert': 'No TT value',
+    'Kalibrieren': 'Calibrate',
+    'Zuerst mit 🗺+ die Spielkarte übernehmen.': 'First apply the game map with 🗺+.',
+    '1. Im Spiel die Karte öffnen (Taste M) und so zoomen, dass dein Gebiet drauf ist.\n2. OK klicken und ein Rechteck um die Karte ziehen.\n3. Danach 2 Punkte auf dem Bild anklicken und ihre Koordinaten bestätigen (z. B. deine Position und einen Teleporter).': '1. Open the map in the game (key M) and zoom so that your area is on it.\n2. Click OK and drag a rectangle around the map.\n3. Then click 2 points on the image and confirm their coordinates (e.g. your position and a teleporter).',
+    'Gebiet effizient abminen: Wabenraster mit Abstand √3 × Finder-Radius – damit wird jede Stelle im Gebiet von genau einem Drop erfasst, ohne Lücken und mit den wenigsten Drops. Das Raster liegt entlang der längsten Seite (lange Reihen, wenig Wenden), läuft als Schlange ab der Ecke, die dir am nächsten ist, und lässt Stellen aus, an denen du schon gedroppt hast. „Hotspots zuerst“ sortiert stattdessen nach erwartetem Wert aus deinen bisherigen Funden.': 'Mine an area efficiently: honeycomb grid with spacing √3 × finder radius – every spot in the area is covered by exactly one drop, without gaps and with the fewest drops. The grid runs along the longest side (long rows, few turns), snakes from the corner nearest to you, and skips spots where you have already dropped. "Hotspots first" sorts by expected value from your finds so far instead.',
+    "Preis je Item frei wählbar – Doppelklick auf 'MU %' (z. B. 120), '+PED/Stk' (Handel als TT + x PED), 'Wert/Stk' oder 'Wert gesamt' (fester Preis). Leer = automatisch (Nexus/Basis). ⚠ = noch kein Marktpreis. Items der laufenden Session stehen mit „(Session)“ auch schon drin.": 'Free price per item – double-click \'MU %\' (e.g. 120), \'+PED/pc\' (trade as TT + x PED), \'Value/pc\' or \'Total value\' (fixed price). Empty = automatic (Nexus/base). ⚠ = no market price yet. Items of the running session are already listed as "(Session)".',
+    "1) Automatisch (empfohlen): Sobald das Spiel läuft, sucht der Tracker die Koordinaten-Anzeige selbst auf dem Bildschirm und liest danach alle 2 s deine Position – daraus entsteht die Laufspur auf der Karte. Die Koordinaten müssen dafür im Spiel sichtbar sein (Radar/Karte). Nur Windows-Texterkennung, nichts wird ins Spiel geschickt.\n2) Ohne OCR: Positions-Knopf im Chatfenster drücken und in einen Kanal senden – eigene Positions-Links, Todesort und erreichte Wegpunkte werden automatisch übernommen.": "1) Automatic (recommended): as soon as the game is running, the tracker finds the coordinate display on the screen by itself and then reads your position every 2 s – this creates the walking track on the map. The coordinates must be visible in the game (radar/map). Windows text recognition only, nothing is sent to the game.\n2) Without OCR: press the position button in the chat window and send it to a channel – your own position links, place of death and reached waypoints are taken over automatically.",
+    "Datenbank offline": "Database offline",
+'Beim nächsten Start nicht mehr fragen': "Don't ask again at next start",
+'Gewinn pro Stunde': 'Profit per hour',
+'Schüsse': 'Shots',
+'Größter Treffer': 'Biggest hit',
+'Außer Reichweite': 'Out of range',
+'Schaden / Stunde': 'Damage / hour',
+'Rüstungstreffer': 'Armor hits',
+'  Enhancer-Brüche': '  Enhancer breaks',
+'Schüsse pro Kill': 'Shots per kill',
+'Loot / Stunde': 'Loot / hour',
+'Kills / Stunde': 'Kills / hour',
+'Flaschen / Stunde': 'Bottles / hour',
+'Neue Ränge': 'New ranks',
+' Rüstungstreffer.\n\nWie viel TT (PED) hat deine Rüstung in dieser Session verloren?': ' armor hits.\n\nHow much TT (PED) did your armor lose in this session?',
+' PEC pro Treffer (gilt ab jetzt)': ' PEC per hit (applies from now on)',
+"Dafür braucht es eine Session mit mindestens 20 erlittenen Treffern.\nSo geht's: Vor der Session den TT-Wert deiner Rüstung notieren, danach erneut – die Differenz hier eintragen.": "This needs a session with at least 20 hits taken.\nHow: note your armor's TT value before the session, then again afterwards – enter the difference here.",
+'Jetzt neu starten, damit die Sprache wechselt?': 'Restart now to switch the language?',
+'Startfenster wieder zeigen': 'Show launcher again',
+' PED, TT). Pause machen oder Loadout/Mob wechseln?': ' PED, TT). Take a break or change loadout/mob?',
+' PED (TT) erreicht – jetzt sichern und aufhören?': ' PED (TT) reached – lock it in and stop?',
+'Ziel von ': 'Target of ',
+'Deine Grenze von -': 'Your limit of -',
+' PED ist erreicht – Pause machen?': ' PED is reached – take a break?',
+'Dein Ziel von +': 'Your target of +',
+' PED ist erreicht – Gewinn mitnehmen?': ' PED is reached – take the profit?',
+'Avatar-Name (für Globals)': 'Avatar name (for globals)',
+'Auto-Start bei erstem Schuss/Loot': 'Auto-start on first shot/loot',
+'Tastenkürzel': 'Hotkeys',
+' HUD ein/aus   ·   ': ' HUD on/off   ·   ',
+' Markups aus Auktion lesen': ' read markups from auction',
+'Ordner: ': 'Folder: ',
+' Plus   (inkl. Markup, 0 = aus)': ' Plus   (incl. markup, 0 = off)',
+') – Details in fehler.log': ') – details in fehler.log',
+'Fehler beim Anzeigen (': 'Error while displaying (',
+' PED   über ': ' PED   above ',
+'noch keine Daten': 'no data yet',
+'GEWINN': 'PROFIT',
+'Es gibt eine nicht beendete ': 'There is an unfinished ',
+'%).\n\nFortsetzen? (Nein = speichern und beenden)': '%).\n\nResume? (No = save and finish)',
+' (nach Update)': ' (after update)',
+'Hinweis: Extra PED z. B. Sonde 0.5 PED pro Drop (Mining) oder Material pro Klick (Crafting).': 'Note: extra PED e.g. probe 0.5 PED per drop (mining) or material per click (crafting).',
+').\n\nHast du vergessen, die Waffe zu tauschen? Trotzdem speichern?': ').\n\nDid you forget to switch the weapon? Save anyway?',
+' Aktionen mit „': ' actions with "',
+'In der laufenden Session wurden ': 'In the running session, ',
+' PED).\n\nMit den neuen Werten neu berechnen (': ' PED).\n\nRecalculate with the new values (',
+"' löschen?": "'? Delete it?",
+'\nWerte bitte von Hand eintragen.': '\nPlease enter the values by hand.',
+'Datenbank nicht erreichbar: ': 'Database not reachable: ',
+' Treffer – Doppelklick übernimmt die Werte': ' results – double-click to apply the values',
+'Nichts gefunden': 'Nothing found',
+'-Session läuft': ' session running',
+'Das ist ein Abschnitt einer anderen Session – Abschnitte können nicht fortgesetzt werden.': 'This is a segment of another session – segments cannot be resumed.',
+' wieder aufnehmen?\n\nAlle Werte laufen weiter, beim Beenden wird sie neu gespeichert.': ' – resume it?\n\nAll values continue; it is saved again when you finish.',
+'Es läuft keine Session. Der Tracker startet sie beim ersten Schuss, Drop oder Fang automatisch – danach kannst du Abschnitte setzen.': 'No session is running. The tracker starts one automatically on the first shot, drop or catch – then you can set segments.',
+'“ läuft – die Session läuft normal weiter': '" is running – the session continues as normal',
+'“ aus dem Loot entfernen?': '" from the loot?',
+'Keine laufende Session. Gespeicherte Sessions: SESSIONS → Session auswählen → Loot bearbeiten.': 'No running session. Saved sessions: SESSIONS → select a session → Edit loot.',
+'Kam ohne Kampf davor (Lager, Belohnung, Handel, Crafting) bzw. beim Shrapnel-Umtausch.\nDoppelklick = doch als Loot zählen.': 'Came without combat beforehand (storage, reward, trade, crafting) or from a shrapnel exchange.\nDouble-click = count as loot after all.',
+'chat.log wählen': 'Choose chat.log',
+'Deine Sessions · ': 'Your sessions · ',
+'über alle Sessions': 'across all sessions',
+'Über Break-even': 'Above break-even',
+'Gestrichelt: Break-even (100 %) · gekappt bei 160 % · Klick auf Balken öffnet Session': 'Dashed: break-even (100 %) · capped at 160 % · click a bar to open the session',
+'… und ': '… and ',
+'Kein Loot gespeichert – mit „Loot bearbeiten“ nachtragen.': 'No loot saved – add it with "Edit loot".',
+'Keine Claims zu dieser Session gespeichert.': 'No claims saved for this session.',
+' Marktwert (Loot ändern: Inventar)': ' market value (change loot: inventory)',
+'Session löschen?': 'Delete session?',
+') endgültig löschen?': ') permanently?',
+"' gelöscht": "' deleted",
+'\nERKANNT: ': '\nDETECTED: ',
+'Den Loot dieser Session auch wieder aus dem Inventar abziehen?\n\nJa = Inventar korrigieren (empfohlen bei Fehl-Sessions)\nNein = Inventar unverändert lassen': "Also remove this session's loot from the inventory?\n\nYes = correct the inventory (recommended for faulty sessions)\nNo = leave the inventory unchanged",
+'Mob-Datenbank: ': 'Mob database: ',
+'Mob-Daten exportiert: ': 'Mob data exported: ',
+' Beiträge übernommen (': ' contributions merged (',
+' Spieler gesamt).\n\nDie Datei „': ' players in total).\n\nThe file "',
+'“ kommt beim nächsten Update mit auf GitHub – dann haben alle Tester die gemeinsamen Daten.': '" goes to GitHub with the next update – then all testers get the shared data.',
+' Mobs · ': ' mobs · ',
+'Drop-Chance = Anteil der Kills, in denen das Item dabei war. Erst ab ~50 Kills belastbar.': 'Drop chance = share of kills in which the item dropped. Only reliable from ~50 kills.',
+'Noch keine Skill-Daten für diesen Mob (werden ab jetzt je Kill gespeichert).': 'No skill data for this mob yet (saved per kill from now on).',
+'Mob umbenennen / zusammenführen': 'Rename / merge mob',
+'Neuer Name für „': 'New name for "',
+'“ (vorhandener Name = zusammenführen):': '" (existing name = merge):',
+'Alle Kills von „': 'Delete all kills of "',
+'“ aus der Mob-Datenbank löschen?': '" from the mob database?',
+'JETZT': 'NOW',
+'Noch keine Kills mit Mob gespeichert. Beim Jagen liest der Tracker die Namensschilder (z. B. „L0 Sabakuma Hatchling“) vom Bildschirm und ordnet jeden Kill samt Loot und Skills dem Mob zu. Falsch erkannt? Oben im LIVE-Bereich den Mob von Hand wählen.': 'No kills with a mob saved yet. While hunting, the tracker reads the name tags (e.g. "L0 Sabakuma Hatchling") from the screen and assigns each kill with its loot and skills to the mob. Detected wrong? Choose the mob by hand in the LIVE area above.',
+'Skill-Punkte (ohne Attribute). Skills haben keinen TT-Wert: du kannst sie nicht am Terminal verkaufen – sie wirken über bessere Treffer, mehr Schaden und Effizienz. Was das bei dir bringt, zeigt die Tabelle unten.': 'Skill points (without attributes). Skills have no TT value: you cannot sell them at a terminal – they work through better hits, more damage and efficiency. The table below shows what that does for you.',
+'Steigen Trefferquote, Crit und Ø Schaden mit den Wochen, wirken deine Skills. Der TT-Return schwankt stark mit Glück – erst über viele Sessions aussagekräftig.': 'If hit rate, crit and average damage rise over the weeks, your skills are working. TT return fluctuates strongly with luck – only meaningful over many sessions.',
+'Noch keine Skill-Daten – sie werden ab jetzt mit jeder Session gespeichert.': 'No skill data yet – saved with every session from now on.',
+'Screenshot fehlgeschlagen (nur unter Windows möglich)': 'Screenshot failed (Windows only)',
+'Suchbegriffe (Komma-getrennt) – Treffer in Handelskanälen werden gemeldet': 'Search terms (comma-separated) – matches in trade channels are reported',
+'Tipp: z. B. „Vibrant Sweat, Shrapnel, Frontier, wtb ammo“. Im Spiel musst du den Kanälen (#calytrade, #arktrade, #cyrenetrade, #nitrade, #rocktrading, #toulan_trade …) beigetreten sein, sonst landen sie nicht im Chat-Log.': 'Tip: e.g. "Vibrant Sweat, Shrapnel, Frontier, wtb ammo". In the game you must have joined the channels (#calytrade, #arktrade, #cyrenetrade, #nitrade, #rocktrading, #toulan_trade …), otherwise they do not end up in the chat log.',
+'“ in die Zwischenablage kopiert – im Spiel einfügen': '" copied to the clipboard – paste it in the game',
+'Flüstern kopieren (/w Name)': 'Copy whisper (/w name)',
+' Zusatzpunkte rund um den Fund eingeplant': ' extra points planned around the find',
+' gefunden! ': ' found! ',
+'Position nicht lesbar – OCR las: „': 'Position not readable – OCR read: "',
+') – Laufspur wird aufgezeichnet': ') – walking track is being recorded',
+'Spiel verbunden: Koordinaten-Anzeige gefunden (': 'Game connected: coordinate display found (',
+'Keine Koordinaten auf dem Bildschirm gefunden.\n\nBitte im Spiel die Anzeige mit deinen Koordinaten einblenden (Radar/Karte) und nochmal suchen – oder den Bereich von Hand wählen.\n\n': 'No coordinates found on screen.\n\nPlease show the display with your coordinates in the game (radar/map) and search again – or choose the area by hand.\n\n',
+'deine KOORDINATEN (z. B. unter dem Radar)': 'your COORDINATES (e.g. below the radar)',
+'die FINDER-/CLAIM-Anzeige (Größe, Tiefe)': 'the FINDER/CLAIM display (size, depth)',
+'die SPIELUHR': 'the GAME CLOCK',
+'die offene KARTE im Spiel (Taste M)': 'the open MAP in the game (key M)',
+'das RADAR (eng um den runden Kreis)': 'the RADAR (tight around the round circle)',
+'Erkannt: ': 'Detected: ',
+'\n\nDie Position wird jetzt automatisch gelesen.': '\n\nThe position is now read automatically.',
+'“\n\nKeine Koordinaten erkannt. Rechteck etwas größer um die Zahlen ziehen.\n': '"\n\nNo coordinates detected. Draw the rectangle a bit larger around the numbers.\n',
+'Keine Uhrzeit erkannt. Gelesen: „': 'No time detected. Read: "',
+'“\n\nErkannt: ': '"\n\nDetected: ',
+'noch nichts – sichtbar, sobald ein Claim angezeigt wird': 'nothing yet – visible as soon as a claim is shown',
+'Bildschirmfoto nicht möglich.\n': 'Screenshot not possible.\n',
+': mit der Maus ein Rechteck um den Text ziehen, dann „Übernehmen“. (Scrollen mit Mausrad / Shift+Mausrad)': ': drag a rectangle around the text with the mouse, then "Apply". (Scroll with mouse wheel / Shift+wheel)',
+' – im Spiel in den Chat einfügen + Enter': ' – paste into the game chat + Enter',
+'lückenlos abdecken': 'cover completely',
+' m noch keine Funde mit Position.\nTipp: zuerst eine Erkundungs-Route laufen.': ' m yet.\nTip: walk an exploration route first.',
+'Für „': 'For "',
+'“ gibt es im Umkreis von ': '" there are no finds with position within ',
+'Noch keine Funde in diesem Zeitraum. Tipp: unter „Position & OCR“ alte Funde aus dem chat.log importieren.': 'No finds in this period yet. Tip: import old finds from chat.log under "Position & OCR".',
+'aus der laufenden Session': 'from the running session',
+' PED\nTT-Rückfluss pro Drop ': ' PED\nTT return per drop ',
+' %\nMit deinem bisherigen Fund-Mix und aktuellen Preisen: ': ' %\nWith your find mix so far and current prices: ',
+' PED pro Drop. Grün = Ressourcen über deinem Break-even.': ' PED per drop. Green = resources above your break-even.',
+'Für den Break-even fehlen noch Daten: ein Mining-Loadout mit Sonde + Finder-Decay anlegen (LOADOUTS, Modus Mining) und ein paar Drops machen / alte Funde importieren.': 'Data for the break-even is still missing: create a mining loadout with probe + finder decay (LOADOUTS, mode Mining) and make a few drops / import old finds.',
+'Echte Markups: im Spiel Auktion öffnen, Ressource suchen und ': 'Real markups: open the auction in the game, search for the resource and press ',
+' drücken – der Tracker liest Name + % vom Bildschirm (Quelle „Auktion“, hat Vorrang vor Nexus). Doppelklick = eigenes MU.': ' – the tracker reads name + % from the screen (source "Auction", takes priority over Nexus). Double-click = own MU.',
+'Doppelklick auf eine Ressource = Route dafür planen. Markups kommen von Entropia Nexus (7 Tage) bzw. deinen eigenen Preisen im Inventar.': 'Double-click a resource = plan a route for it. Markups come from Entropia Nexus (7 days) or your own prices in the inventory.',
+' Läufe · ': ' runs · ',
+' % · mit MU ': ' % · with MU ',
+'Nur Gebiete mit mind. 3 Drops. Grün = TT pro Drop über deinen Kosten (': 'Only areas with at least 3 drops. Green = TT per drop above your costs (',
+'Claims – Doppelklick auf Größe, Tiefe oder Notiz zum Bearbeiten · Entf = löschen': 'Claims – double-click size, depth or note to edit · Del = delete',
+'Größe ✎': 'Size ✎',
+' Claim(s) löschen?': ' claim(s)?',
+'Claim löschen': 'Delete claim',
+'Tiefe: noch keine Daten (Finder-Bereich einrichten oder unter Claims eintragen)': 'Depth: no data yet (set up the finder area or enter it under Claims)',
+') · deine Funde ': ') · your finds ',
+' mit Position) · Ø ': ' with position) · avg ',
+'  → lohnt sich nach deinen Daten': '  → worth it according to your data',
+'  → nach deinen Daten aktuell Verlust': '  → currently a loss according to your data',
+'  → zu wenig Daten für eine Aussage – Erkunden sammelt sie': '  → too little data for a statement – exploring collects it',
+' keins – zeichnen oder Kreis um deine Position (Umkreis)': ' none – draw one or a circle around your position (radius)',
+'  (noch nicht gesetzt)': '  (not set yet)',
+'   Maßstab:': '   Scale:',
+'(nicht gesetzt)': '(not set)',
+'Beim Laufen fotografiert der Tracker dein Radar ab und setzt die Bilder an der gelesenen Position auf der Overlay-Karte zusammen. Radar-Bereich einmal markieren; den Maßstab (wie viele Meter der Radar-Kreis breit ist) stellst du in der Karte mit − / + so ein, dass die Bilder nahtlos passen.': 'While you walk, the tracker photographs your radar and stitches the images together at the read position on the overlay map. Mark the radar area once; set the scale (how many meters wide the radar circle is) in the map with − / + so that the images fit seamlessly.',
+'Finder-Anzeige (optional): Größe und Tiefe automatisch mitlesen': 'Finder display (optional): read size and depth automatically',
+'  (nicht gesetzt – Größe/Tiefe sonst unter „Claims“ eintragen)': '  (not set – otherwise enter size/depth under "Claims")',
+' Claims aus dem chat.log (ohne Position)': ' claims from chat.log (without position)',
+' Drops und ': ' drops and ',
+'Radar-Maßstab: ': 'Radar scale: ',
+'-Karte von ripcraze.com …': ' map from ripcraze.com …',
+'-Karte von ripcraze.com übernommen – deine Koordinaten werden darauf angezeigt.': ' map from ripcraze.com applied – your coordinates are shown on it.',
+'Konnte das Kartenbild nicht speichern.\n': 'Could not save the map image.\n',
+' von 2 anklicken · Esc = abbrechen': ' of 2 – click · Esc = cancel',
+'Welche Koordinaten hat dieser Punkt? (X, Y)\nVorgabe = deine aktuelle Position': 'What are the coordinates of this point? (X, Y)\nDefault = your current position',
+'Der 2. Punkt braucht andere Koordinaten als der erste (mind. 20 m entfernt) – z. B. einen Teleporter oder eine Stelle, deren Koordinaten du kennst.': 'The 2nd point needs different coordinates than the first (at least 20 m apart) – e.g. a teleporter or a spot whose coordinates you know.',
+' km² – jetzt „Route planen“': ' km² – now "Plan route"',
+'alle Ressourcen': 'all resources',
+'Noch keine Funde mit Position.\nPosition einrichten unter MINING → Position & OCR,\ndann werden Drops und Claims hier eingetragen.': 'No finds with position yet.\nSet up position under MINING → Position & OCR,\nthen drops and claims are entered here.',
+' beißt laut Daten nur ': ' only bites according to the data ',
+' – die Spieluhr ist evtl. verstellt': ' – the game clock may be off',
+'Tageslänge: ': 'Day length: ',
+'Tageslänge noch unbekannt – 2× Spielzeit eintragen (mind. 3 Min. Abstand) oder Uhr-Bereich wählen': 'Day length still unknown – enter the game time twice (at least 3 min apart) or choose the clock area',
+' echte Minuten': ' real minutes',
+' – Tageslänge berechnet: ': ' – day length calculated: ',
+' – nach 3+ Minuten nochmal eintragen, dann läuft die Uhr von selbst': ' – enter again after 3+ minutes, then the clock runs by itself',
+'Uhr-Bereich wählen (automatisch)': 'Choose clock area (automatic)',
+'Deine Fänge der letzten 30 Min. sagen: Spielzeit liegt bei ': 'Your catches of the last 30 min suggest: game time is around ',
+'Fischdaten (Zeitfenster, Gewässer, Mindest-Ködertiefe, Stärke, Seltenheit) laut Entropia Central Fisch-Wiki. Die Spielzeit hängt vom Planeten und vom Längengrad ab – deshalb hier einstellen oder per Bildschirm mitlesen lassen.': 'Fish data (time window, waters, minimum bait depth, strength, rarity) according to the Entropia Central fish wiki. Game time depends on the planet and longitude – so set it here or let it be read from the screen.',
+'Stärke': 'Strength',
+'pro Abbau (jede Ausbeute aus einem Claim) – nicht pro Drop': 'per extraction (each yield from a claim) – not per drop',
+'pro Drop (nur Decay – Sonden rechnet der Tracker selbst: Erz 2, Enmatter 1)': 'per drop (decay only – the tracker calculates probes itself: ore 2, enmatter 1)',
+'aus deinem letzten Kauf': 'from your last purchase',
+'aus deinem Kauf berechnet': 'calculated from your purchase',
+'(L)-Item: MU unbekannt – trag ihn ein, wenn du ihn kennst': '(L) item: MU unknown – enter it if you know it',
+'+ Neu': '+ New',
+'Noch keine Loadouts.\n„+ Neu“ klicken.': 'No loadouts yet.\nClick "+ New".',
+'Ungespeicherte Änderungen verwerfen?': 'Discard unsaved changes?',
+'Pro Slot ein Item. Namen tippen + Enter (oder 🔍) sucht in Entropia Nexus und übernimmt Decay und Ammo automatisch. Werte kannst du jederzeit überschreiben.': 'One item per slot. Type a name + Enter (or 🔍) to search Entropia Nexus and take over decay and ammo automatically. You can overwrite values at any time.',
+' PED pro Stunde (ohne Heilung/Rüstung)': ' PED per hour (without healing/armor)',
+'bei 40 Schuss/Minute ≈ ': 'at 40 shots/minute ≈ ',
+' % (TT-Rückfluss ': ' % (TT return ',
+'Break-even-Markup mit deinen bisherigen Funden: ': 'Break-even markup with your finds so far: ',
+' PEC ((L)-Items: du zahlst den MU beim Kauf und verbrauchst ihn mit)': ' PEC ((L) items: you pay the MU at purchase and use it up with the item)',
+'davon Kauf-Markup auf den Decay: ': 'of which purchase markup on the decay: ',
+' PEC pro Abbau (wird nur beim Abbauen eines Claims berechnet)': ' PEC per extraction (only counted when extracting a claim)',
+'Noch keine Kosten eingetragen.': 'No costs entered yet.',
+'“ gibt es schon – überschreiben?': '" already exists – overwrite?',
+' und aktiv': ' and active',
+'“ löschen?': '"? Delete it?',
+') – steht in fehler.log, Tracker läuft weiter': ') – see fehler.log, tracker keeps running',
+'Drop gezählt (Taste ': 'Drop counted (key ',
+' Käufe aus dem Log gelesen (Inventar → Käufe)': ' purchases read from the log (Inventory → Purchases)',
+' Drops nachträglich korrigiert': ' drops corrected retroactively',
+'Limitiert (L) – kann nicht repariert werden, bald leer!': 'Limited (L) – cannot be repaired, running out soon!',
+'Bitte bald reparieren': 'Please repair soon',
+'Session läuft': 'Session running',
+'In der Zwischenablage ist kein Inventar.\n\naccount.entropiauniverse.com → Inventory → „COPY CSV“ klicken, dann hier nochmal auf „Konto-Import“.': 'There is no inventory in the clipboard.\n\nClick account.entropiauniverse.com → Inventory → "COPY CSV", then click "Account import" here again.',
+'In der Zwischenablage sind nur ': 'The clipboard contains only ',
+'.\nAlle anderen würden auf 0 gesetzt.\n\nWahrscheinlich ist nicht das komplette Inventar kopiert (account.entropiauniverse.com → Inventory → „COPY CSV“).\n\nTrotzdem importieren?': '.\nAll others would be set to 0.\n\nThe complete inventory was probably not copied (account.entropiauniverse.com → Inventory → "COPY CSV").\n\nImport anyway?',
+' Items übernommen (': ' items imported (',
+' PED TT).\nNeu: ': ' PED TT).\nNew: ',
+' · nicht mehr vorhanden: ': ' · no longer present: ',
+'\nDie laufende Session wurde nicht verändert.': '\nThe running session was not changed.',
+'Realisiert (Erlös | Gewinn)': 'Realized (proceeds | profit)',
+'Gewinn über TT': 'Profit over TT',
+'Gebühr': 'Fee',
+'Käufe (je Kauf eigener Preis/MU – Doppelklick auf Preis oder TT zum Ändern)': 'Purchases (own price/MU per purchase – double-click price or TT to change)',
+'Bezahlt für „': 'Paid for "',
+'Ausgewählten Kauf löschen?': 'Delete the selected purchase?',
+'Kauf löschen': 'Delete purchase',
+'“ ist in keinem Loadout.': '" is in no loadout.',
+' % MU in welches Loadout übernehmen?\n\n': ' % MU – apply to which loadout?\n\n',
+' % MU für ': ' % MU for ',
+'“ übernommen (nur dort)': '" applied (only there)',
+'Ausgewählte Buchung löschen?': 'Delete the selected booking?',
+'Kein TT-Wert': 'No TT value',
+'“ stattdessen als Preis pro Stück (PED) übernehmen?': '" as price per piece (PED) instead?',
+' % Bonus). Die Ammo kommt deinen Schusskosten zugute, deshalb wird der Wert als realisiert gebucht.': ' % bonus). The ammo reduces your shot costs, so the value is booked as realized.',
+'Rückgängig': 'Undo',
+'Rückgängig machen?': 'Undo?',
+' PED rückgängig machen?\n\nDie Menge kommt zurück ins Inventar, der Erlös wird ausgebucht.': ' PED – undo?\n\nThe quantity returns to the inventory, the proceeds are removed.',
+'\nLaufende Session (noch nicht gebucht): Kosten ': '\nRunning session (not booked yet): costs ',
+'KOSTEN': 'COSTS',
+'FÄNGE': 'CATCHES',
+'FÄNGE/H': 'CATCHES/H',
+'kein Loadout': 'no loadout',
+'● läuft': '● running',
+'Kein Sweat mehr': 'No more sweat',
+'Mob leer, tot oder weg? Nächsten Mob suchen.': 'Mob empty, dead or gone? Find the next mob.',
+'Heilen oder Mob wechseln': 'Heal or change mob',
+'Session starten und looten': 'Start a session and loot',
+'noch kein Loot': 'no loot yet',
+' PED · mit MU ': ' PED · with MU ',
+' · Rückfluss TT ': ' · TT return ',
+'“ übernommen: ': '" applied: ',
+'Ausgerüstet erkannt: ': 'Equipped item detected: ',
+'Neues Loadout aus dem Spiel angelegt: „': 'New loadout created from the game: "',
+'Kosten bitte im Loadout eintragen (nicht auf Nexus gefunden)': 'Please enter costs in the loadout (not found on Nexus)',
+'Auktion/Markt öffnen, Item suchen, sodass Name + Markup-% sichtbar sind, dann ': 'Open auction/market, search for the item so that name + markup % are visible, then press ',
+'Markups übernommen': 'Markups applied',
+'Fehler – siehe oben bzw. fehler.log. Enter zum Schliessen...': 'Error – see above or fehler.log. Press Enter to close...',
+' jetzt herunterladen und installieren?\n\nDer Tracker startet danach neu, die laufende Session läuft weiter. Vorher wird automatisch ein Backup gemacht.': ' – download and install now?\n\nThe tracker restarts afterwards, the running session continues. A backup is made automatically beforehand.',
+}
+for _k, _v in _EN_ADD.items():
+    I18N_EN.setdefault(_k, _v)
+I18N_EN.update(_EN_ADD)
+
 _TR_RE = None
+_TR_UP = None
+_LET = "A-Za-zÄÖÜäöüß"
+
+
+def _tr_pattern(keys):
+    parts = []
+    for k in keys:
+        pre = "(?<![%s])" % _LET if k[0].isalpha() else ""
+        post = "(?![%s])" % _LET if k[-1].isalpha() else ""
+        parts.append(pre + re.escape(k) + post)
+    return re.compile("(" + "|".join(parts) + ")")
 
 
 def tr(text):
     """Deutsche Oberflaechentexte ins Englische uebersetzen (nur wenn Englisch gewaehlt ist)."""
-    global _TR_RE
+    global _TR_RE, _TR_UP
     if LANG != "en" or not isinstance(text, str) or not text:
         return text
     if text in I18N_EN:
         return I18N_EN[text]
     if _TR_RE is None:
         keys = sorted((k for k in I18N_EN if len(k) >= 4 and k not in ("läuft", "Weiter")), key=len, reverse=True)
-        _TR_RE = re.compile(r"(?<![A-Za-zÄÖÜäöüß])(" + "|".join(re.escape(k) for k in keys) + r")(?![A-Za-zÄÖÜäöüß])")
+        _TR_RE = _tr_pattern(keys)
+        up = {}
+        for k in keys:
+            up.setdefault(k.upper(), I18N_EN[k].upper())
+        _TR_UP = (_tr_pattern(sorted(up, key=len, reverse=True)), up)
+    if text == text.upper() and any(c.isalpha() for c in text):
+        rx, up = _TR_UP
+        return rx.sub(lambda m: up.get(m.group(1), m.group(1)), text)
     return _TR_RE.sub(lambda m: I18N_EN.get(m.group(1), m.group(1)), text)
 
 
@@ -4453,6 +5706,29 @@ def run_gui():
     from tkinter import filedialog, messagebox, simpledialog, ttk
 
     cfg = load_config()
+    AUTO_COSTS.update({k_: v_ for k_, v_ in (cfg.get("auto_costs") or {}).items() if k_ in AUTO_COSTS})
+    pf_ = APP_DIR / "einstellungen_patch.json"     # einmalige Korrektur einzelner Einstellungen
+    if pf_.exists():
+        try:
+            cfg.update(json.loads(pf_.read_text(encoding="utf-8")))
+            save_config(cfg)
+            pf_.rename(pf_.with_suffix(".erledigt"))
+        except Exception as e_:
+            _mlog("einstellungen_patch", e_)
+    rf_ = APP_DIR / "wiederherstellen.json"     # {"from": Backup-Ordner, "tables": [...], "hist_after": ts}
+    if rf_.exists():
+        try:
+            j_ = json.loads(rf_.read_text(encoding="utf-8"))
+            src_db_ = APP_DIR / j_["from"]
+            if src_db_.is_dir():
+                src_db_ = src_db_ / DB_PATH.name
+            make_backup("vor-wiederherstellung")
+            restore_tables(src_db_, j_.get("tables") or ["inventory", "account_inv"], j_.get("hist_after"))
+            rf_.rename(rf_.with_suffix(".erledigt"))
+        except Exception as e_:
+            _mlog("wiederherstellen", e_)
+    if not cfg.get("auto_armor", False):     # automatische Ruestung vorerst aus (wird noch verfeinert)
+        AUTO_COSTS["armor"], AUTO_COSTS["armor_name"] = 0.0, ""
     if not RESTART_FLAG.exists() and not cfg.get("launcher_skip") and not os.environ.get("ET_NO_LAUNCHER"):
         if not show_launcher(cfg):
             return
@@ -4558,9 +5834,30 @@ def run_gui():
     upd_l = tk.Label(upd_box, text="", bg=SIDE, fg="#3ecf8e", font=("Segoe UI Semibold", 9), cursor="hand2")
 
     def _show_update(tag):
-        upd_l.config(text=tr("⬆ Update verfügbar") + f": {tag}")
+        upd_l.config(text=tr("⬆ Update verfügbar") + f": {tag}  –  " + tr("jetzt installieren"))
         upd_l.pack(anchor="w", padx=18, pady=(0, 8))
-        upd_l.bind("<Button-1>", lambda e: __import__("webbrowser").open(RELEASES_URL))
+        upd_l.bind("<Button-1>", lambda e: do_update(tag))
+
+    def do_update(tag):
+        if state.get("updating"):
+            return
+        if not messagebox.askyesno("Update", f"Version {tag} jetzt herunterladen und installieren?\n\n"
+                                             "Der Tracker startet danach neu, die laufende Session läuft weiter. "
+                                             "Vorher wird automatisch ein Backup gemacht."):
+            return
+        state["updating"] = True
+        upd_l.config(text=tr("⬇ Lade Update …"))
+
+        def prog(f_):
+            q.put(("upd_prog", f_))
+
+        def work():
+            try:
+                ok_, msg_, exe_ = download_update(prog)
+            except Exception as e_:
+                ok_, msg_, exe_ = False, f"Update fehlgeschlagen: {type(e_).__name__}", None
+            q.put(("upd_done", (ok_, msg_, exe_)))
+        threading.Thread(target=work, daemon=True).start()
 
     def _upd_thread():
         if not cfg.get("update_check", True):
@@ -4577,12 +5874,19 @@ def run_gui():
     mode_box = ttk.Combobox(side, textvariable=mode_var, values=MODES, width=18, state="readonly")
     mode_box.pack(fill="x", padx=14, pady=(0, 12))
 
-    nav_items = [("dash", "▦  DASHBOARD"), ("live", "◉  LIVE"), ("details", "≣  DETAILS"), ("sessions", "◷  SESSIONS"), ("skills", "✦  SKILLS"),
-                 ("mobs", "🐾  MOBS"), ("loadouts", "⚙  LOADOUTS"), ("inventory", "▤  INVENTAR"),
+    nav_items = [("dash", "▦  DASHBOARD"), ("live", "◉  LIVE"), ("details", "≣  DETAILS"),
+                 ("sessions", "◷  SESSIONS"), ("week", "🗓  WOCHE"), ("skills", "✦  SKILLS"),
+                 ("mobs", "🐾  MOBS"), ("prog", "🏅  MISSIONEN"),
+                 ("loadouts", "⚙  LOADOUTS"), ("inventory", "▤  INVENTAR"),
                  ("mining", "⛏  MINING"), ("fishing", "🎣  FISHING"),
                  ("radar", "⇄  TRADE-RADAR"), ("settings", "☰  EINSTELLUNGEN")]
+    NAV_GROUPS = {"dash": "ÜBERSICHT", "sessions": "AUSWERTUNG", "loadouts": "AUSRÜSTUNG",
+                  "mining": "TÄTIGKEITEN", "radar": "MARKT", "settings": "SYSTEM"}
     nav_labels = {}
     for key, text in nav_items:
+        if key in NAV_GROUPS:
+            tk.Label(side, text=tr(NAV_GROUPS[key]) if "tr" in globals() else NAV_GROUPS[key], bg=SIDE, fg="#4a5160",
+                     font=("Segoe UI", 7, "bold"), anchor="w", padx=18).pack(fill="x", pady=(8, 0))
         nl = tk.Label(side, text=text, bg=SIDE, fg=DIM, font=("Segoe UI Semibold", 9), anchor="w",
                       padx=16, pady=8, cursor="hand2")
         nl.pack(fill="x", padx=6)
@@ -4613,6 +5917,7 @@ def run_gui():
     holder = tk.Frame(content, bg=BG)
     holder.pack(fill="both", expand=True, padx=20, pady=(0, 6))
     pages = {k: tk.Frame(holder, bg=BG) for k, _ in nav_items}
+    root.after(5000, lambda: prog_start())
     status_l = tk.Label(content, text="", bg=BG, fg=DIM, font=("Segoe UI", 8), anchor="w")
     status_l.pack(fill="x", padx=20, pady=(0, 6))
 
@@ -4704,6 +6009,7 @@ def run_gui():
     extra_e.pack(side="left", padx=(12, 4))
     flat_btn(cin, "+ Kosten PED", lambda: add_extra(), pady=3).pack(side="left")
     flat_btn(cin, "🎒 Loot", lambda: live_loot_editor(), pady=3).pack(side="left", padx=(8, 0))
+    flat_btn(cin, "↪ Kills umbuchen", lambda: kill_reassign(), pady=3).pack(side="left", padx=(8, 0))
     seg_b = flat_btn(cin, "◧ Abschnitt", lambda: segment_toggle(), pady=3)
     seg_b.pack(side="left", padx=(8, 0))
     seg_l = clbl(cin, "", fg=ACC, font=("Segoe UI", 8))
@@ -4883,6 +6189,9 @@ def run_gui():
         ]),
         ("Sweat, Skills & Sonstiges", [
             ("Sweat-Flaschen", lambda s: f"{s.bottles:g}"),
+            ("Ernte (Zusatz)", lambda s: (f"{s.harv_att} Versuche, {max(0, s.harv_att - s.harv_fail)} Treffer, "
+                                          f"Wert {s.harv_loot:.2f}" + (f", Return {s.harv_loot / s.harv_cost * 100:.0f}%"
+                                                                       if s.harv_cost > 0 else "")) if s.harv_att else "–"),
             ("Pulls (Sweat-Zeilen)", lambda s: str(s.pulls)),
             ("Ø Flaschen pro Pull", lambda s: f"{s.bottles / s.pulls:.2f}" if s.pulls else "–"),
             ("Bester Pull", lambda s: f"{s.best_pull:g}"),
@@ -4987,10 +6296,198 @@ def run_gui():
     )(check_latest_release()), daemon=True).start(), pady=3).pack(side="left")
     flat_btn(r0b, "🐞 Fehler melden / Idee", lambda: _wb.open(f"https://github.com/{GITHUB_REPO}/issues/new"),
              pady=3).pack(side="left", padx=8)
+
+    def report_now():
+        try:
+            p_ = make_report()
+        except Exception as e_:
+            set_status(f"Fehlerbericht fehlgeschlagen: {e_}")
+            return
+        set_status(f"Fehlerbericht erstellt: {p_.name} – diese Datei per Discord an Pax schicken")
+        if os.name == "nt":
+            try:
+                subprocess.Popen(["explorer", "/select,", str(p_)])
+            except OSError:
+                pass
+    flat_btn(r0b, "📦 Fehlerbericht erstellen", report_now, pady=3).pack(side="left", padx=(0, 8))
     upd_var = tk.BooleanVar(value=bool(cfg.get("update_check", True)))
     tk.Checkbutton(r0b, text="beim Start prüfen", variable=upd_var, bg=CARD, fg=DIM, activebackground=CARD,
                    selectcolor=CARD2, command=lambda: (cfg.__setitem__("update_check", upd_var.get()),
                                                       save_config(cfg))).pack(side="left")
+    r0d = srow("Backup")
+    bk_l = clbl(r0d, "", font=("Segoe UI", 9))
+    bk_l.pack(side="left", padx=(0, 8))
+
+    def backup_label():
+        d_ = last_backup_day()
+        bk_l.config(text=(f"letztes: {d_}" if d_ else "noch keins") + "  ·  täglich automatisch, 7 Tage")
+
+    def backup_tick():
+        if last_backup_day() != datetime.now().strftime("%Y-%m-%d"):
+            threading.Thread(target=lambda: (make_backup(), root.after(0, backup_label)), daemon=True).start()
+        root.after(30 * 60 * 1000, backup_tick)
+
+    def backup_now():
+        d_ = make_backup("manuell")
+        backup_label()
+        set_status(f"Backup gespeichert: {d_.name}" if d_ else "Backup fehlgeschlagen – siehe fehler.log")
+    flat_btn(r0d, "Jetzt sichern", backup_now, pady=3).pack(side="left")
+    flat_btn(r0d, "Ordner öffnen", lambda: (BACKUP_DIR.mkdir(exist_ok=True), os.startfile(str(BACKUP_DIR))
+                                            if os.name == "nt" else None), pady=3).pack(side="left", padx=8)
+    backup_label()
+    root.after(20000, backup_tick)
+    r0e = srow("Stop-Loss / Gewinn-Ziel")
+    clbl(r0e, "Warnen bei Verlust ab", fg=DIM, font=("Segoe UI", 9)).pack(side="left")
+    loss_e = entry(r0e, 6, f"{float(cfg.get('alert_loss', 0) or 0):g}")
+    loss_e.config(bg=CARD2)
+    loss_e.pack(side="left", padx=4)
+    clbl(r0e, "PED   ·   Ziel-Gewinn", fg=DIM, font=("Segoe UI", 9)).pack(side="left")
+    gain_e = entry(r0e, 6, f"{float(cfg.get('alert_gain', 0) or 0):g}")
+    gain_e.config(bg=CARD2)
+    gain_e.pack(side="left", padx=4)
+    clbl(r0e, "PED   (0 = aus, je Session, gerechnet in TT)", fg=DIM, font=("Segoe UI", 9)).pack(side="left")
+
+    def alert_save(_=None):
+        cfg["alert_loss"] = abs(to_float(loss_e.get(), 0) or 0)
+        cfg["alert_gain"] = abs(to_float(gain_e.get(), 0) or 0)
+        save_config(cfg)
+    for e_ in (loss_e, gain_e):
+        e_.bind("<Return>", alert_save)
+        e_.bind("<FocusOut>", alert_save)
+
+    TOOL_SLOTS = ("Waffe", "Amp", "Scope/Sight", "Finder", "Finder-Amp", "Extraktor", "Angelrute", "Sonstiges")
+
+    def tool_tick():
+        """Werkzeug-Verschleiss seit dem letzten Konto-Import mitrechnen und rechtzeitig (ohne Ton) erinnern."""
+        if "tool_import" not in cfg and (APP_DIR / "konto_inventar.txt").exists():
+            cfg["tool_import"] = datetime.fromtimestamp((APP_DIR / "konto_inventar.txt").stat().st_mtime).strftime(
+                "%d.%m. %H:%M")
+        try:
+            s_ = state["session"]
+            lo_ = loadouts.get(s_.loadout) if s_ and s_.ended is None else None
+            if lo_:
+                b_ = s_.by_loadout.get(s_.loadout) or {}
+                key_ = (s_.started, s_.loadout)
+                last_ = state.setdefault("tool_last", {})
+                acts_, extr_ = int(b_.get("actions", 0)), int(s_.extracts)
+                pa_, pe_ = last_.get(key_, (acts_, extr_))
+                last_[key_] = (acts_, extr_)
+                da_, de_ = max(0, acts_ - pa_), max(0, extr_ - pe_)
+                if da_ or de_:
+                    use_ = cfg.setdefault("tool_use", {})
+                    for it_ in lo_.get("items", []):
+                        if it_.get("slot") not in TOOL_SLOTS or not it_.get("decay_pec"):
+                            continue
+                        n_ = de_ if it_.get("slot") == "Extraktor" else da_
+                        nm_ = it_.get("name") or ""
+                        use_[nm_] = use_.get(nm_, 0.0) + n_ * float(it_["decay_pec"]) / 100
+                    save_config(cfg)
+                inv_ = account_inv_map()
+                warned_ = cfg.setdefault("tool_warned", {})
+                for it_ in lo_.get("items", []):
+                    nm_ = it_.get("name") or ""
+                    if it_.get("slot") not in TOOL_SLOTS or nm_ not in inv_:
+                        continue
+                    tt0_ = sum(v_ or 0 for _c, _q, v_ in inv_[nm_][1])
+                    if tt0_ <= 0:
+                        continue
+                    rest_ = tt0_ - (cfg.get("tool_use") or {}).get(nm_, 0.0)
+                    lvl_ = 2 if rest_ <= 0.2 else (1 if rest_ <= max(1.0, tt0_ * 0.1) else 0)
+                    if lvl_ > warned_.get(nm_, 0):
+                        warned_[nm_] = lvl_
+                        save_config(cfg)
+                        lim_ = "(L)" in nm_
+                        toast("Zustand", "Reparatur" if not lim_ else "Bald leer", nm_[:26],
+                              (f"noch ca. {max(0.0, rest_):.2f} PED TT – "
+                               + ("Ersatz besorgen, (L) kann nicht repariert werden" if lim_ else "bald reparieren")
+                               + f" (geschätzt seit Konto-Import {cfg.get('tool_import', '')})"),
+                              (), BAD if lvl_ == 2 else ACC, force=True)
+        except Exception:
+            pass
+        root.after(20000, tool_tick)
+    root.after(25000, tool_tick)
+
+    def shrapnel_convert(ua_val):
+        """Shrapnel -> Universal Ammo: die umgewandelte Shrapnel-Menge sofort aus dem Inventar nehmen.
+        Was noch nicht im Inventar liegt (Loot der laufenden Session), wird beim Speichern der Session abgezogen."""
+        fac_ = float(cfg.get("shrapnel_ua_factor", 1.01)) or 1.01
+        need_ = round(ua_val / fac_ / 0.0001)
+        if need_ <= 0:
+            return
+        con_ = db_init()
+        row_ = con_.execute("SELECT qty FROM inventory WHERE item='Shrapnel'").fetchone()
+        con_.close()
+        have_ = int(row_[0]) if row_ and row_[0] else 0
+        take_ = min(need_, have_)
+        if take_ > 0:
+            inv_sell("Shrapnel", take_, round(take_ * 0.0001 * fac_, 4), "Universal Ammo")
+        rest_ = need_ - take_
+        s_ = state["session"]
+        if rest_ > 0 and s_ and s_.ended is None:
+            if not isinstance(getattr(s_, "consumed", None), list):
+                s_.consumed = []
+            s_.consumed.append(["Shrapnel", rest_, round(rest_ * 0.0001 * fac_, 4), "Universal Ammo"])
+        set_status(f"Umgewandelt: {need_:,} Shrapnel → {ua_val:.2f} PED Universal Ammo".replace(",", ".")
+                   + (f" ({rest_:,} aus dieser Session, wird beim Speichern abgezogen)".replace(",", ".")
+                      if rest_ > 0 else ""))
+        if state.get("page") == "inventory":
+            try:
+                show_inventory(pages["inventory"])
+            except Exception:
+                pass
+
+    def conv_tick():
+        try:
+            cp_ = parser.conv_pending
+            if cp_ and time.time() - cp_[2] > 7:      # keine Missions-Meldung gekommen -> echter Umtausch
+                parser.conv_pending = None
+                shrapnel_convert(cp_[1])
+        except Exception as e_:
+            log_error(f"Shrapnel-Umtausch: {e_}")
+        root.after(2000, conv_tick)
+    root.after(5000, conv_tick)
+
+    def alert_tick():
+        """Laufende Session hat das Verlust-Limit oder das Gewinn-Ziel erreicht -> einmal Einblendung (ohne Ton)."""
+        try:
+            s_ = state["session"]
+            lim_, goal_ = float(cfg.get("alert_loss", 0) or 0), float(cfg.get("alert_gain", 0) or 0)
+            if s_ and s_.ended is None and (lim_ or goal_):
+                pr_ = s_.loot_total - s_.cost
+                done_ = getattr(s_, "alerts_done", None)
+                if done_ is None:
+                    done_ = s_.alerts_done = []
+                if lim_ and pr_ <= -lim_ and f"loss{lim_}" not in done_:
+                    done_.append(f"loss{lim_}")
+                    toast("Info", "Stop-Loss erreicht", f"{pr_:+.2f} PED", color=BAD, secs=20, force=True,
+                          sub=f"Diese Session liegt {abs(pr_):.2f} PED im Minus (Limit {lim_:g} PED, TT). "
+                              "Pause machen oder Loadout/Mob wechseln?")
+                if goal_ and pr_ >= goal_ and f"gain{goal_}" not in done_:
+                    done_.append(f"gain{goal_}")
+                    toast("Info", "Gewinn-Ziel erreicht", f"{pr_:+.2f} PED", color=GOOD, secs=20, force=True,
+                          sub=f"Ziel von {goal_:g} PED (TT) erreicht – jetzt sichern und aufhören?")
+        except Exception:
+            pass
+        root.after(5000, alert_tick)
+    root.after(8000, alert_tick)
+    r0c = srow("Rüstung / FAP (automatisch)")
+    auto_l = clbl(r0c, "", font=("Segoe UI", 9))
+    auto_l.pack(side="left", padx=(0, 8))
+
+    def auto_label():
+        a_, h_ = AUTO_COSTS.get("armor_name"), AUTO_COSTS.get("fap_name")
+        auto_l.config(text=(f"{a_}: ~{AUTO_COSTS['armor'] * 100:.3f} PEC/Treffer" if a_ else
+                            ("Rüstung: –" if cfg.get("auto_armor", False) else "Rüstung: aus (kommt später)"))
+                      + "   ·   " + (f"{h_}: {AUTO_COSTS['heal'] * 100:.3f} PEC/Heilung" if h_ else "FAP: –"))
+        root.after(5000, auto_label)
+    auto_label()
+
+    def auto_reset():
+        for k_ in ("armor", "heal"):
+            q.put(("auto_cost", (k_, "", 0.0)))
+    flat_btn(r0c, "Zurücksetzen", auto_reset, pady=3).pack(side="left")
+    clbl(r0c, "Wird erkannt, sobald du die Rüstung anziehst bzw. den FAP in die Hand nimmst. "
+              "Eigene Werte im Loadout haben Vorrang.", fg=DIM, font=("Segoe UI", 8)).pack(side="left", padx=8)
     r2 = srow("Avatar-Name (für Globals)")
     name_e = entry(r2, 30, cfg["avatar_name"])
     name_e.config(bg=CARD2)
@@ -5102,7 +6599,7 @@ def run_gui():
         for k, f in pages.items():
             f.pack_forget()
             nav_labels[k].config(bg=SIDE, fg=DIM)
-        nav_labels[key].config(bg="#161a20", fg=FG)
+        nav_labels[key].config(bg="#161a20", fg=ACC)
         page_title.config(text=dict(nav_items)[key].split("  ", 1)[1])
         pages[key].pack(fill="both", expand=True)
         state["page"] = key
@@ -5113,8 +6610,12 @@ def run_gui():
                 show_history(pages["sessions"])
             elif key == "skills":
                 build_skills(pages["skills"])
+            elif key == "week":
+                build_week(pages["week"])
             elif key == "mobs":
                 build_mobs(pages["mobs"])
+            elif key == "prog":
+                build_prog(pages["prog"])
             elif key == "inventory":
                 show_inventory(pages["inventory"])
             elif key == "loadouts":
@@ -5130,7 +6631,11 @@ def run_gui():
                 build_radar(pages["radar"])
         except Exception as e:  # Seite darf die App nie abstuerzen lassen
             import traceback
-            (APP_DIR / "fehler.log").write_text(traceback.format_exc(), encoding="utf-8")
+            try:
+                with open(APP_DIR / "fehler.log", "a", encoding="utf-8") as f_:
+                    f_.write(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}] Seite {key}\n{traceback.format_exc()}")
+            except OSError:
+                pass
             set_status(f"Fehler beim Anzeigen ({type(e).__name__}) – Details in fehler.log")
 
     def side_session_click():
@@ -5279,7 +6784,7 @@ def run_gui():
         combat_bar.create_rectangle(0, 0, bw, 6, fill=LINE, outline="")
         combat_bar.create_rectangle(0, 0, bw * min(cpct, 100) / 100, 6, fill=BLUE, outline="")
         hrs = s.elapsed / 3600
-        mults = [v / c for _, v, c in s.kills if c > 0]
+        mults = [v / c for t_, v, c in s.kills if c > 0 and t_ != ""]
         kpi_vals["cycled"].config(text=fmt_ped(s.cost))
         kpi_vals["ph"].config(text=(fmt_ped(mb / hrs, True) if s.elapsed > 60 else "–"),
                               fg=pc(mb >= 0) if s.elapsed > 60 else FG)
@@ -5288,8 +6793,8 @@ def run_gui():
         chart_l.config(text=f"Gewinn dieser Session  {fmt_ped(mb, True)} PED   über {fmt_time(s.elapsed)}")
         each_vals["loot"].config(text=fmt_ped(s.avg_loot_per_kill))
         each_vals["cost"].config(text=fmt_ped(s.avg_cost_per_kill))
-        each_vals["best"].config(text=fmt_ped(max((v for _, v, _ in s.kills), default=0)))
-        if s.mode == "Hunting":
+        each_vals["best"].config(text=fmt_ped(max((v for t_, v, _ in s.kills if t_ != ""), default=0)))
+        if s.mode in COMBAT_MODES:
             shots = s.hits + s.misses
             st = (f"Treffer {s.hits / shots * 100 if shots else 0:.1f}%  ·  Crit "
                   f"{s.crits / s.hits * 100 if s.hits else 0:.1f}%  ·  DMG {s.damage_dealt:.0f}"
@@ -5304,8 +6809,16 @@ def run_gui():
             st = (f"Fänge {s.catches}" + (f"  ·  {s.catches / h_:.0f}/h" if h_ > 0.02 else "")
                   + (f"  ·  bester: {s.best_fish[0]} ({s.best_fish[1]:.2f})" if s.best_fish[0] else "")
                   + (f"\n{top}" if top else ""))
+        elif s.mode == "Handel":
+            st = (f"Trades {s.trades}  ·  Auktionen {s.auctions}\nVerkaufsgewinn (Inventar) "
+                  f"{sales_profit_between(s.started, s.ended or time.time()):+.2f} PED")
         else:
             st = f"Loot-Ereignisse {s.loot_events}"
+        if s.harv_att:
+            ok_ = max(0, s.harv_att - s.harv_fail)
+            st += (f"\nErnte: {s.harv_att} Versuche, {ok_} Treffer ({ok_ / s.harv_att * 100:.0f}%)  ·  Wert {s.harv_loot:.2f}"
+                   f"  ·  Return {s.harv_loot / s.harv_cost * 100:.0f}%" if s.harv_cost > 0 else
+                   f"\nErnte: {s.harv_att} Versuche, {ok_} Treffer  ·  Wert {s.harv_loot:.2f} PED")
         if s.pulls:
             st += f"\nSweat: {s.bottles:g} Flaschen in {s.pulls} Pulls (Ø {s.bottles / s.pulls:.1f}, bester {s.best_pull:g})"
         if s.skills:
@@ -5368,13 +6881,28 @@ def run_gui():
         kr2 = tk.Frame(parent, bg=BG)
         kr2.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         tot = led["totals"]
-        prof_all = tot_val - tot_cost
-        items = (("Lifetime Return", f"{tot_val / tot_cost * 100:.1f}%" if tot_cost else "—",
-                  pc(tot_val >= tot_cost), f"{fmt_ped(prof_all, True)} PED inkl. MU"),
+        # Verkaufte Sachen: echter Erloes statt geschaetztem Markup; Unverkauftes bleibt geschaetzt
+        try:
+            con3_ = db_init()
+            tt_all_ = con3_.execute("SELECT COALESCE(SUM(loot),0) FROM sessions "
+                                    "WHERE COALESCE(is_segment,0)=0").fetchone()[0] or 0.0
+            con3_.close()
+        except sqlite3.Error:
+            tt_all_ = 0.0
+        if ls_ and ls_.ended is None:
+            tt_all_ += ls_.loot_total
+        sale_mu_ = tot.get("mu_gain", 0.0)                       # Erloes - TT der Verkaeufe (mehr oder weniger)
+        open_mu_ = tot.get("tied_mu", 0.0) - tot.get("tied_tt", 0.0)   # Markup auf Unverkauftes (Schaetzung)
+        adj_val = tt_all_ + sale_mu_ + open_mu_ if tot.get("sold_tt", 0) > 0 else tot_val
+        prof_all = adj_val - tot_cost
+        items = (("Lifetime Return", f"{adj_val / tot_cost * 100:.1f}%" if tot_cost else "—",
+                  pc(adj_val >= tot_cost),
+                  f"{fmt_ped(prof_all, True)} PED" + (f" · Verkäufe {fmt_ped(sale_mu_, True)} MU"
+                                                      if tot.get("sold_tt", 0) > 0 else " inkl. MU")),
                  ("Lifetime Gewinn", fmt_ped(prof_all, True), pc(prof_all >= 0),
                   f"{fmt_ped(prof_all / n, True) if n else '0'} PED pro Session"),
                  ("Zeit getrackt", f"{int(tot_h)}h {int(tot_h * 60) % 60}m", FG, f"{n} Sessions"),
-                 ("Realisiert", fmt_ped(tot["net"], True), pc(tot["net"] >= 0), "nur echte Verkäufe"),
+                 ("Realisiert", fmt_ped(tot["net"], True), pc(tot["net"] >= 0), f"noch {fmt_ped(tot.get('tied_mu', 0))} im Inventar"),
                  ("Umgesetzt", fmt_ped(tot_cost), FG, f"{fmt_ped(tot_cost / n) if n else '0'} PED pro Session"))
         for i, (t, v, col, sub) in enumerate(items):
             kr2.columnconfigure(i, weight=1)
@@ -5518,7 +7046,23 @@ def run_gui():
         if rows:
             mc = card(parent)
             mc.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-            cap(mc, "Nach Modus (inkl. Markup)").pack(anchor="w", padx=14, pady=(10, 4))
+            mh_ = tk.Frame(mc, bg=CARD)
+            mh_.pack(fill="x", padx=14, pady=(10, 4))
+            cap(mh_, "Nach Modus (inkl. Markup)").pack(side="left")
+            md_ = clbl(mh_, "Details je Werkzeug ›", fg=ACC, font=("Segoe UI", 8))
+            md_.config(cursor="hand2")
+            md_.pack(side="right")
+            md_.bind("<Button-1>", lambda e: activity_window())
+            try:
+                _m, tools_d, harv_d = activity_report()
+            except Exception:
+                tools_d, harv_d = {}, {}
+            best_d = {}
+            for (md2_, nm2_), t2_ in tools_d.items():
+                if t2_["cost"] >= 1.0:
+                    r2_ = t2_["loot"] / t2_["cost"]
+                    if md2_ not in best_d or r2_ > best_d[md2_][1]:
+                        best_d[md2_] = (nm2_, r2_)
             mrow = tk.Frame(mc, bg=CARD)
             mrow.pack(fill="x", padx=14, pady=(0, 12))
             agg = {}
@@ -5539,6 +7083,23 @@ def run_gui():
                          font=("Segoe UI Black", 15)).pack(anchor="w", padx=10)
                 tk.Label(f_, text=(f"{val / cst * 100:.1f}% Return · " if cst else "") + f"{n_} Sessions · "
                          f"{hrs:.1f} h" + (f" · {pr / hrs:+.2f} PED/h" if hrs > 0.05 else ""),
+                         bg=CARD2, fg=DIM, font=("Segoe UI", 8)).pack(anchor="w", padx=10,
+                                                                      pady=(0, 2 if mo in best_d else 8))
+                if mo in best_d:
+                    tk.Label(f_, text=f"★ {best_d[mo][0][:26]}  {best_d[mo][1] * 100:.0f}%", bg=CARD2, fg=GOOD,
+                             font=("Segoe UI", 8)).pack(anchor="w", padx=10, pady=(0, 8))
+            hv_ = [sum(t_[k_] for t_ in harv_d.values()) for k_ in ("att", "cost", "loot")]
+            if hv_[0]:
+                i = len(agg)
+                mrow.columnconfigure(i, weight=1)
+                f_ = tk.Frame(mrow, bg=CARD2, highlightthickness=1, highlightbackground=LINE)
+                f_.grid(row=0, column=i, sticky="nsew", padx=(8, 0))
+                pr = hv_[2] - hv_[1]
+                tk.Label(f_, text="ERNTE (ZUSATZ)", bg=CARD2, fg=DIM, font=("Segoe UI Semibold", 8)).pack(
+                    anchor="w", padx=10, pady=(8, 0))
+                tk.Label(f_, text=fmt_ped(pr, True), bg=CARD2, fg=pc(pr >= 0),
+                         font=("Segoe UI Black", 15)).pack(anchor="w", padx=10)
+                tk.Label(f_, text=(f"{hv_[2] / hv_[1] * 100:.1f}% Return · " if hv_[1] else "") + f"{hv_[0]} Versuche",
                          bg=CARD2, fg=DIM, font=("Segoe UI", 8)).pack(anchor="w", padx=10, pady=(0, 8))
         # Letzte Sessions
         rc = card(parent)
@@ -5693,8 +7254,9 @@ def run_gui():
             state["session"] = s
             stop_session()
 
-    def restart_tracker(reason="Update"):
-        """Startet den Tracker neu (z. B. nach einem Update); laufende Session + Log-Position bleiben erhalten."""
+    def restart_tracker(reason="Update", new_exe=None):
+        """Startet den Tracker neu (z. B. nach einem Update); laufende Session + Log-Position bleiben erhalten.
+        new_exe: heruntergeladene neue .exe -> nach dem Beenden ueber eine kleine .bat austauschen und starten."""
         me = Path(sys.executable if FROZEN else __file__).resolve()
         if not FROZEN:
             try:
@@ -5704,6 +7266,8 @@ def run_gui():
                 set_status(f"Update fehlerhaft, Neustart abgebrochen: {type(e).__name__}")
                 return
         autosave()
+        if reason == "Update":
+            make_backup("vor-update")
         t = state.get("tailer")
         try:
             RESTART_FLAG.write_text(json.dumps({"log_pos": t.pos if t else None, "reason": reason}),
@@ -5722,6 +7286,18 @@ def run_gui():
             exe = w
         flags = 0x00000008 if os.name == "nt" else 0  # DETACHED_PROCESS
         cmd_ = [str(exe)] if FROZEN else [str(exe), str(me)]
+        if new_exe and FROZEN and os.name == "nt":
+            bat_ = APP_DIR / "update_tauschen.bat"
+            bat_.write_text(
+                "@echo off\r\n"
+                f":warte\r\ntasklist /FI \"PID eq {os.getpid()}\" | find \"{os.getpid()}\" >nul && "
+                "(ping -n 2 127.0.0.1 >nul & goto warte)\r\n"
+                f":tausch\r\nmove /y \"{new_exe}\" \"{me}\" >nul 2>nul\r\n"
+                f"if exist \"{new_exe}\" (ping -n 2 127.0.0.1 >nul & goto tausch)\r\n"
+                f"start \"\" \"{me}\"\r\n"
+                "del \"%~f0\"\r\n", encoding="utf-8")
+            cmd_ = ["cmd", "/c", str(bat_)]
+            flags = 0x08000000 | 0x00000008     # kein Fenster, losgeloest
         subprocess.Popen(cmd_, cwd=str(APP_DIR), creationflags=flags)
         if t:
             t.stop()
@@ -5790,6 +7366,23 @@ def run_gui():
             return probes_map_for(lo, nx_)
         return dict(cfg.get("probes_per_drop") or {"Erz": 2, "Enmatter": 1})
 
+    def set_harvest(name):
+        """Harvester erkannt/gewaehlt: Ernte laeuft als Zusatzspalte in der laufenden Session."""
+        state["harv_lo"] = name or None
+        sync_harvest()
+        if name:
+            set_status(f"Harvester aktiv: {name} – Ernte wird als Zusatzspalte mitgezählt")
+
+    def sync_harvest():
+        s_ = state.get("session")
+        if not (s_ and s_.ended is None):
+            return
+        nm_ = state.get("harv_lo")
+        lo_ = loadouts.get(nm_) if nm_ else None
+        s_.harv_on = bool(lo_)
+        s_.harv_lo = nm_ or ""
+        s_.harv_cpa = loadout_costs(lo_)[0] if lo_ else 0.0
+
     def apply_loadout(_=None):
         lo = loadouts.get(lo_var.get())
         cfg["active_loadout"] = lo_var.get() if lo else ""
@@ -5797,6 +7390,11 @@ def run_gui():
             state["heal_cost"] = state["armor_cost"] = state["extract_cost"] = 0.0
             lo_info.config(text="")
             return
+        if lo.get("mode") == "Harvesting":
+            set_harvest(lo_var.get())          # Ernte-Tool: Hauptloadout der Session bleibt unveraendert
+            lo_var.set(state.get("main_lo") or "")
+            return
+        state["main_lo"] = lo_var.get()
         act, heal, armor = loadout_costs(lo)
         state["heal_cost"], state["armor_cost"] = heal, armor
         state["extract_cost"] = loadout_extract_cost(lo)
@@ -5846,7 +7444,7 @@ def run_gui():
         name_v.pack(side="left", padx=4)
         lbl(hdr, "Modus:", fg=DIM).pack(side="left", padx=(8, 0))
         lmode = tk.StringVar(value=MODES[0])
-        ttk.Combobox(hdr, textvariable=lmode, values=MODES, width=9, state="readonly").pack(side="left", padx=4)
+        ttk.Combobox(hdr, textvariable=lmode, values=LOADOUT_MODES, width=11, state="readonly").pack(side="left", padx=4)
 
         cols = ("Slot", "Item", "Decay PEC", "Ammo-Burn", "Extra PED", "PEC/Nutzung")
         tv = ttk.Treeview(right, columns=cols, show="headings", height=8)
@@ -6136,6 +7734,9 @@ def run_gui():
         s.loot_total = sum(s.loot_value.values())
         s.skills = Counter(sm.get("skills") or {})
         s.attributes = Counter(sm.get("attributes") or {})
+        hv0_ = sm.get("harv") or {}
+        s.harv_att, s.harv_fail = int(hv0_.get("att", 0)), int(hv0_.get("fail", 0))
+        s.harv_loot, s.harv_cost, s.harv_lo = float(hv0_.get("loot", 0)), float(hv0_.get("cost", 0)), hv0_.get("lo", "")
         for f_ in ("deaths", "revives", "armor_hits", "crits", "heals", "enh_breaks", "catches", "bottles",
                    "pulls"):
             if f_ in sm:
@@ -6147,7 +7748,12 @@ def run_gui():
         s.by_loadout = sm.get("by_loadout") or {}
         s.loadout_spans = sm.get("loadout_spans") or [[0.0, lo_name]]
         nk = int(r.get("kills") or 0)
-        if nk:   # einzelne Kills sind nicht gespeichert -> Durchschnitt je Kill nachbilden
+        kl_ = sm.get("kills_list") or []
+        if kl_ and len(kl_) == nk:     # echte Einzel-Kills gespeichert
+            s.kills = [list(k_) for k_ in kl_]
+            s._cost_mark = s.cost
+            s._shots_mark = s.hits + s.misses
+        elif nk:   # alte Session ohne Einzel-Kills -> Platzhalter (Zeit "") zaehlen mit, aber nicht in Statistiken
             s.kills = [["", s.loot_total / nk, s.cost / nk] for _ in range(nk)]
             s._cost_mark = s.cost
             s._shots_mark = s.hits + s.misses
@@ -6396,6 +8002,58 @@ def run_gui():
         w.protocol("WM_DELETE_WINDOW", close_)
         fill_()
 
+    def kill_reassign():
+        """Letzte Kills (mit Loot und Skills) auf einen anderen Mob umbuchen - fuer falsch erkannte Mobs."""
+        con_ = mob_db()
+        rows_ = con_.execute("SELECT id, ts, mob, loot_tt FROM mob_kills ORDER BY id DESC LIMIT 60").fetchall()
+        known_ = [r_[0] for r_ in con_.execute("SELECT DISTINCT mob FROM mob_kills ORDER BY mob")]
+        con_.close()
+        if not rows_:
+            messagebox.showinfo("Kills umbuchen", "Noch keine Kills mit Mob gespeichert.")
+            return
+        w_ = tk.Toplevel(root)
+        w_.title("Kills umbuchen")
+        w_.configure(bg=BG)
+        w_.attributes("-topmost", True)
+        clbl(w_, "Falsch erkannte Kills markieren (Strg/Shift = mehrere), Ziel-Mob wählen, umbuchen. "
+                 "Loot und Skills wandern mit.", fg=DIM, font=("Segoe UI", 9), wraplength=520,
+             justify="left").pack(anchor="w", padx=10, pady=(10, 4))
+        cols_ = ("Zeit", "Mob", "Loot TT")
+        tv_ = ttk.Treeview(w_, columns=cols_, show="headings", height=14, selectmode="extended")
+        for c_, wd_ in zip(cols_, (150, 260, 90)):
+            tv_.heading(c_, text=c_)
+            tv_.column(c_, width=wd_, anchor="e" if c_ == "Loot TT" else "w")
+        tv_.pack(fill="both", expand=True, padx=10, pady=4)
+        for id_, ts_, mob_, tt_ in rows_:
+            tv_.insert("", "end", iid=str(id_), values=(str(ts_)[:19], mob_, f"{(tt_ or 0):.2f}"))
+        # Vorauswahl: die neuesten Kills am Stueck, die denselben (vermutlich falschen) Mob haben
+        first_ = rows_[0][2]
+        pre_ = []
+        for r_ in rows_:
+            if r_[2] != first_:
+                break
+            pre_.append(str(r_[0]))
+        tv_.selection_set(pre_[:30])
+        fr_ = tk.Frame(w_, bg=BG)
+        fr_.pack(fill="x", padx=10, pady=(4, 10))
+        cap(fr_, "Neuer Mob").pack(side="left", padx=(0, 6))
+        tgt_ = tk.StringVar(value="")
+        cb_ = ttk.Combobox(fr_, textvariable=tgt_, width=28, values=known_)
+        cb_.pack(side="left")
+        info_ = clbl(fr_, "", fg=DIM, font=("Segoe UI", 8))
+        info_.pack(side="left", padx=8)
+
+        def go_():
+            sel_ = [int(i_) for i_ in tv_.selection()]
+            new_ = tgt_.get().strip()
+            if not sel_ or not new_:
+                info_.config(text="Kills markieren und Ziel-Mob eintragen")
+                return
+            mob_rename(None, new_, sel_)
+            set_status(f"{len(sel_)} Kill(s) auf „{new_}“ umgebucht")
+            w_.destroy()
+        flat_btn(fr_, "↪ Umbuchen", go_, pady=3).pack(side="right")
+
     def live_loot_editor():
         s = state["session"]
         if not (s and s.ended is None):
@@ -6582,7 +8240,7 @@ def run_gui():
             for i, (t, v, sub, c) in enumerate((
                     ("Diesen Monat", fmt_ped(mprof, True), f"{len(mrows)} Sessions", pc(mprof >= 0)),
                     ("Globals / HoFs", str(glob), "über alle Sessions", ACC),
-                    ("Über Break-even", str(be), f"von {len(rows)} Sessions", FG),
+                    ("Über Break-even", str(be), f"{tr('von')} {len(rows)} Sessions", FG),
                     ("Ø Session", f"{int(avg_h)}h {int(avg_h * 60) % 60}m", f"{fmt_ped(tot_cost / len(rows))} PED umgesetzt", FG))):
                 kg.columnconfigure(i, weight=1)
                 kpi(kg, t, v, sub, c).grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
@@ -6641,6 +8299,103 @@ def run_gui():
             flat_btn(bb, "Auswertung je Loadout", loadout_window, pady=4).pack(side="left")
             flat_btn(bb, "Als CSV exportieren (Excel)", export_csv, pady=4).pack(side="left", padx=8)
 
+        def kill_timeline(parent_, sm_, started_=None):
+            """Jeder Kill als Punkt (Loot-Multiplikator), laufender Return als Linie, Globals, Loadout-Wechsel."""
+            kl_ = [k_ for k_ in (sm_.get("kills_list") or []) if k_ and k_[0]]
+            if len(kl_) < 2 and started_:       # aeltere Session: Kills aus der Mob-Datenbank
+                try:
+                    con_ = mob_db()
+                    kl_ = [[(t_ or "")[11:19], lt_ or 0.0, c_ or 0.0] for t_, lt_, c_ in con_.execute(
+                        "SELECT ts, loot_tt, cost FROM mob_kills WHERE session=? ORDER BY id", (started_,))]
+                    con_.close()
+                except sqlite3.Error:
+                    kl_ = []
+            kc_ = card(parent_)
+            kc_.pack(fill="x", pady=(0, 10))
+            cap(kc_, f"Kill-Verlauf ({len(kl_)} Kills)").pack(anchor="w", padx=14, pady=(10, 2))
+            if len(kl_) < 2:
+                clbl(kc_, "Für diese Session gibt es noch keinen Kill-Verlauf – wird ab jetzt bei jeder Session "
+                          "gespeichert.", fg=DIM, font=("Segoe UI", 8)).pack(anchor="w", padx=14, pady=(0, 10))
+                return
+
+            def secs(hms_):
+                try:
+                    h_, m_, s__ = (int(x_) for x_ in hms_.split(":")[:3])
+                    return h_ * 3600 + m_ * 60 + s__
+                except ValueError:
+                    return None
+            pts_, t0_, prev_, add_ = [], None, None, 0
+            for t_, loot_, cost_ in kl_:
+                sc_ = secs(t_)
+                if sc_ is None:
+                    continue
+                if prev_ is not None and sc_ < prev_ - 3600:
+                    add_ += 86400                     # ueber Mitternacht
+                prev_ = sc_
+                sc_ += add_
+                t0_ = sc_ if t0_ is None else t0_
+                pts_.append((sc_ - t0_, loot_, cost_))
+            if len(pts_) < 2:
+                return
+            span_ = max(1, pts_[-1][0])
+            gl_ = []
+            for g_ in sm_.get("globals_list") or []:
+                sc_ = secs(str(g_[0]))
+                if sc_ is not None:
+                    gl_.append(((sc_ - (t0_ % 86400)) % 86400, g_[2], bool(g_[3]) if len(g_) > 3 else False))
+            cv_ = tk.Canvas(kc_, height=190, bg=CARD, highlightthickness=0)
+            cv_.pack(fill="x", padx=14, pady=(0, 4))
+            ymax_ = 4.0
+
+            def draw(_e=None):
+                cv_.delete("all")
+                W_, H_ = max(300, cv_.winfo_width()), 190
+                L_, R_, T_, B_ = 34, 10, 8, 20
+                def X(t_):
+                    return L_ + (W_ - L_ - R_) * t_ / span_
+                def Y(m_):
+                    return T_ + (H_ - T_ - B_) * (1 - min(m_, ymax_) / ymax_)
+                cols_ = ("#1f2630", "#262019", "#1d2a22", "#291e29")
+                spans_ = sm_.get("loadout_spans") or []
+                for i_, (st__, ln_) in enumerate(spans_):
+                    en_ = spans_[i_ + 1][0] if i_ + 1 < len(spans_) else span_
+                    if en_ > st__ and len(spans_) > 1:
+                        cv_.create_rectangle(X(min(st__, span_)), T_, X(min(en_, span_)), H_ - B_,
+                                             fill=cols_[i_ % len(cols_)], outline="")
+                        if X(min(en_, span_)) - X(min(st__, span_)) > 60:
+                            cv_.create_text(X(min(st__, span_)) + 3, T_ + 2, text=ln_[:22], anchor="nw", fill=DIM,
+                                            font=("Segoe UI", 7))
+                for m_ in (1, 2, 3, 4):
+                    cv_.create_line(L_, Y(m_), W_ - R_, Y(m_), fill=LINE if m_ != 1 else "#55606e",
+                                    dash=() if m_ == 1 else (2, 3))
+                    cv_.create_text(L_ - 4, Y(m_), text=f"{m_}×", anchor="e", fill=DIM, font=("Segoe UI", 7))
+                cv_.create_text(L_ - 4, Y(0), text="0", anchor="e", fill=DIM, font=("Segoe UI", 7))
+                tl_, tc_, line_ = 0.0, 0.0, []
+                for t_, lo_, co_ in pts_:
+                    tl_ += lo_
+                    tc_ += co_
+                    if tc_ > 0:
+                        line_ += [X(t_), Y(tl_ / tc_)]
+                    m_ = lo_ / co_ if co_ > 0 else 0
+                    x_, y_ = X(t_), Y(m_)
+                    c_ = GOOD if m_ >= 1 else BAD
+                    r_ = 4 if m_ > ymax_ else 2.5
+                    cv_.create_oval(x_ - r_, y_ - r_, x_ + r_, y_ + r_, fill=c_, outline="")
+                    if m_ > ymax_:
+                        cv_.create_text(x_, y_ - 8, text=f"{m_:.0f}×", fill=GOOD, font=("Segoe UI Semibold", 7))
+                if len(line_) >= 4:
+                    cv_.create_line(*line_, fill=BLUE, width=2, smooth=True)
+                for gt_, gv_, hof_ in gl_:
+                    if 0 <= gt_ <= span_:
+                        cv_.create_text(X(gt_), T_ + 12, text="★", fill=ACC, font=("Segoe UI", 12 if hof_ else 9))
+                cv_.create_text(L_, H_ - 4, text="Start", anchor="sw", fill=DIM, font=("Segoe UI", 7))
+                cv_.create_text(W_ - R_, H_ - 4, text=fmt_time(span_), anchor="se", fill=DIM, font=("Segoe UI", 7))
+            cv_.bind("<Configure>", draw)
+            cv_.after(50, draw)
+            clbl(kc_, "Punkt = Loot eines Kills ÷ Kosten seit dem Kill davor (grün ≥ 1×, rot < 1×) · blaue Linie = "
+                      "laufender Return · ★ = Global · Farbflächen = Loadout-Abschnitte", fg=DIM,
+                 font=("Segoe UI", 8)).pack(anchor="w", padx=14, pady=(0, 10))
+
         def detail(sid):
             r = by_id.get(int(sid))
             if not r:
@@ -6675,6 +8430,8 @@ def run_gui():
                 f.pack(side="left", padx=(0, 30))
                 cap(f, t).pack(anchor="w")
                 tk.Label(f, text=v, bg=CARD, fg=c, font=("Segoe UI Black", 16)).pack(anchor="w")
+            if (r.get("mode") or "Hunting") == "Hunting":
+                kill_timeline(right, sm, r.get("started"))
             g = tk.Frame(right, bg=BG)
             g.pack(fill="both", expand=True)
             g.columnconfigure(0, weight=1)
@@ -6699,6 +8456,10 @@ def run_gui():
                      ("Ø Multiplikator", f"{sum(multis) / len(multis):.2f}x" if multis else "–"),
                      ("Sweat", f"{sm.get('bottles', 0):g} Flaschen / {sm.get('pulls', 0)} Pulls"),
                      ("Tode", str(sm.get("deaths", 0)))]
+            hv_ = sm.get("harv") or {}
+            if hv_.get("att"):
+                lines.append(("Ernte (Zusatz)", f"{hv_['att']} Versuche · Wert {hv_.get('loot', 0):.2f}"
+                              + (f" · Return {hv_['loot'] / hv_['cost'] * 100:.0f}%" if hv_.get("cost") else "")))
             for a, b in lines:
                 rf = tk.Frame(c1, bg=CARD)
                 rf.pack(fill="x", padx=14)
@@ -6938,11 +8699,18 @@ def run_gui():
             n_ = Counter(n for n, _l in rec).most_common(1)[0][0]
             l_ = next((l for n, l in reversed(rec) if n == n_), None)
             return n_, l_, "erkannt"
+        # Kein Namensschild sichtbar (Mob schon tot/umgefallen): letzten erkannten Kill-Mob nehmen,
+        # solange er hoechstens 10 Minuten her ist - beim Farmen bleibt man meist am selben Mob.
+        lk_ = mobst.get("last_kill")
+        if lk_ and now - lk_[0] < 600 and lk_[3] is state["session"]:
+            return lk_[1], lk_[2], "wie zuvor"
         return "Unbekannt", None, "–"
 
     def mob_scan_tick():
         s_ = state["session"]
-        if not (cfg.get("mob_scan", True) and s_ and s_.active and s_.mode == "Hunting" and s_.in_combat):
+        sweating_ = time.time() - parser.last_sweat_wall < 20
+        if not (cfg.get("mob_scan", True) and s_ and s_.active and s_.mode == "Hunting" and
+                (s_.in_combat or sweating_)):
             return
         if mobst["busy"] or time.time() - mobst["scan_t"] < float(cfg.get("mob_scan_s", 4)) or not game_foreground():
             return
@@ -6950,6 +8718,13 @@ def run_gui():
         mobst["scan_t"] = time.time()
         rect_ = game_rect()
         known_ = mob_known()
+        # derselbe Bildschirm-Scan liefert auch Waffe + Markt-MU -> eigener MU/Waffen-Scan entfaellt in dieser Runde
+        share_ = cfg.get("mu_autoscan", True) and not mu_scan["busy"]
+        if share_:
+            mu_scan["t"] = time.time()
+            names_ = mu_scan_names()
+            eqn_ = equip_names()
+            own_ = state.get("own_tools") or ()
 
         def work():
             try:
@@ -6957,6 +8732,16 @@ def run_gui():
                 if rect_:
                     ln_ = [l_ for l_ in ln_ if rect_[0] <= l_[0] < rect_[2] and rect_[1] <= l_[1] < rect_[3]]
                 pl_ = parse_nameplates(ln_, rect_, known_)
+                if share_:
+                    try:
+                        eq_ = detect_equipped(ln_, rect_, eqn_, own_)
+                        if eq_:
+                            q.put(("equipped", eq_))
+                        h_ = parse_market_price(ln_, names_, cfg.get("markup_window", "markup_30d"))
+                        if h_:
+                            q.put(("auction_done", (h_, True)))
+                    except Exception:
+                        pass
                 try:   # Diagnose (nur Spielfenster, nur Zeilen, die wie Namensschilder aussehen)
                     (APP_DIR / "mob_scan_debug.txt").write_text(
                         f"{datetime.now():%H:%M:%S} rect={rect_} zeilen={len(ln_)}\n"
@@ -7001,8 +8786,10 @@ def run_gui():
             if mobst["skill_mark"] is None:
                 mobst["skill_mark"] = sk_now
             name, lvl, src = mob_current()
+            if name != "Unbekannt":
+                mobst["last_kill"] = (time.time(), name, lvl, s_)
             mobst["pending"] = {"ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "session": session_key(),
-                                "mob": name, "level": lvl, "src": src, "items": [],
+                                "mob": name, "level": lvl, "src": src, "items": [], "loadout": s_.loadout,
                                 "cost": s_.kills[-1][2] if s_.kills else 0.0,
                                 "skill": max(0.0, sk_now - mobst["skill_mark"]), "deadline": time.time() + 6}
             mobst["skill_mark"] = sk_now
@@ -7011,20 +8798,323 @@ def run_gui():
             mobst["pending"]["deadline"] = time.time() + 6
 
     def mob_tick():
+        if state.pop("prog_dirty", False) and state.get("page") == "prog":
+            build_prog(pages["prog"])
         if mobst["pending"] and time.time() > mobst["pending"]["deadline"]:
             mob_finish()
         mob_scan_tick()
+
+    def build_prog(parent):
+        """Missionen (Dailies, aktiv, erledigt) und Item-Tiers aus dem chat.log."""
+        for w in parent.winfo_children():
+            w.destroy()
+        parent.columnconfigure(0, weight=1)
+        parent.columnconfigure(1, weight=1)
+        parent.rowconfigure(1, weight=1)
+        off_ = datetime.now() - datetime.utcnow()
+
+        def loc_(ts_):
+            try:
+                return (datetime.strptime(ts_, "%Y-%m-%d %H:%M:%S") + off_).strftime("%d.%m. %H:%M")
+            except (ValueError, TypeError):
+                return ts_ or ""
+        top_ = tk.Frame(parent, bg=BG)
+        top_.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        mi_ = prog_missions()
+        clbl(top_, f"Heute erledigt: {len(mi_['today'])} Mission(en)", font=("Segoe UI Black", 13)).pack(side="left")
+
+        def refill_():
+            set_status("Lese Missionen und Tiers aus dem chat.log …")
+
+            def work_():
+                q.put(("prog_done", prog_backfill(cfg.get("chat_log", ""))))
+            threading.Thread(target=work_, daemon=True).start()
+        flat_btn(top_, "⟳ Aus chat.log nachtragen", refill_, pady=3).pack(side="right")
+        # --- Missionen
+        lc_ = card(parent)
+        lc_.grid(row=1, column=0, sticky="nsew", padx=(0, 10))
+        cap(lc_, "HEUTE ERLEDIGT").pack(anchor="w", padx=14, pady=(10, 2))
+        if mi_["today"]:
+            for n_, ts_ in mi_["today"][-12:]:
+                rf_ = tk.Frame(lc_, bg=CARD)
+                rf_.pack(fill="x", padx=14)
+                clbl(rf_, "✔ " + n_, fg=GOOD, font=("Segoe UI", 9)).pack(side="left")
+                clbl(rf_, loc_(ts_)[-5:], fg=DIM, font=("Segoe UI", 8)).pack(side="right")
+        else:
+            clbl(lc_, "Heute noch keine Mission abgeschlossen.", fg=DIM, font=("Segoe UI", 9)).pack(anchor="w", padx=14)
+        cap(lc_, "AKTIV / IN ARBEIT (letzte 30 Tage)").pack(anchor="w", padx=14, pady=(12, 2))
+        acols_ = ("Mission", "Stand", "Zuletzt")
+        av_ = ttk.Treeview(lc_, columns=acols_, show="headings", height=7)
+        for c_, wd_ in zip(acols_, (300, 90, 100)):
+            av_.heading(c_, text=c_)
+            av_.column(c_, width=wd_, anchor="w")
+        for n_, ts_, ev_ in mi_["active"]:
+            av_.insert("", "end", values=(n_, tr("angenommen") if ev_ == "neu" else tr("in Arbeit"), loc_(ts_)))
+        av_.pack(fill="x", padx=14)
+        cap(lc_, "ERLEDIGT").pack(anchor="w", padx=14, pady=(12, 2))
+        dcols_ = ("Mission", "Anzahl", "Zuletzt")
+        dv_ = ttk.Treeview(lc_, columns=dcols_, show="headings", height=10)
+        for c_, wd_ in zip(dcols_, (300, 60, 100)):
+            dv_.heading(c_, text=c_)
+            dv_.column(c_, width=wd_, anchor="e" if c_ == "Anzahl" else "w")
+        for n_, c_, ts_ in mi_["done"]:
+            dv_.insert("", "end", values=(n_, c_, loc_(ts_)))
+        dv_.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        clbl(lc_, "Quelle: Missions-Meldungen im chat.log. Codex-Fortschritt schreibt das Spiel nicht ins Log.",
+             fg=DIM, font=("Segoe UI", 8)).pack(anchor="w", padx=14, pady=(0, 10))
+        # --- Item-Tiers
+        rc_ = card(parent)
+        rc_.grid(row=1, column=1, sticky="nsew")
+        cap(rc_, "ITEM-TIERS").pack(anchor="w", padx=14, pady=(10, 2))
+        tcols_ = ("Item", "Tier", "Tier-Ups 7 Tage", "Tier / Tag", "Zuletzt")
+        tv_ = ttk.Treeview(rc_, columns=tcols_, show="headings", height=22)
+        for c_, wd_ in zip(tcols_, (260, 55, 95, 70, 100)):
+            tv_.heading(c_, text=c_)
+            tv_.column(c_, width=wd_, anchor="w" if c_ in ("Item", "Zuletzt") else "e")
+        tv_.tag_configure("act", foreground=GOOD)
+        tv_.tag_configure("old", foreground=DIM)
+        for it_, cur_, last_, ups_, rate_, _first in prog_tiers():
+            tv_.insert("", "end", tags=("act" if ups_ else "old",),
+                       values=(it_, f"{cur_:.2f}", ups_ or "–", f"{rate_:.3f}" if rate_ else "–", loc_(last_)))
+        tv_.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        clbl(rc_, "Grün = in den letzten 7 Tagen gestiegen. Tier / Tag = Zuwachs seit der ersten Meldung.",
+             fg=DIM, font=("Segoe UI", 8)).pack(anchor="w", padx=14, pady=(0, 10))
+
+    def code_backup_start():
+        if cfg.get("code_backup_desktop", True):
+            def w_():
+                r_ = code_backup_desktop()
+                if r_:
+                    root.after(0, lambda: set_status(f"Code-Backup auf dem Desktop: {r_.parent.name}"))
+            threading.Thread(target=w_, daemon=True).start()
+        root.after(6 * 3600 * 1000, code_backup_start)
+    root.after(12000, code_backup_start)
+
+    def prog_start():
+        if cfg.get("fix_prog_1"):
+            return
+
+        def work_():
+            q.put(("prog_done", prog_backfill(cfg.get("chat_log", ""))))
+        threading.Thread(target=work_, daemon=True).start()
+
+    def build_week(parent):
+        from datetime import timedelta as _td
+        for w in parent.winfo_children():
+            w.destroy()
+        today_ = datetime.now().date()
+        mon_ = today_ - _td(days=today_.weekday()) + _td(weeks=int(mobst.get("week_off", 0)))
+        rep_ = week_report(mon_)
+        top_ = tk.Frame(parent, bg=BG)
+        top_.pack(fill="x", pady=(0, 8))
+
+        def shift(d_):
+            mobst["week_off"] = min(0, int(mobst.get("week_off", 0)) + d_)
+            build_week(parent)
+        flat_btn(top_, "‹", lambda: shift(-1), pady=3).pack(side="left")
+        tk.Label(top_, text=f"{'KW' if LANG == 'de' else 'Week'} {mon_.isocalendar()[1]}  ·  "
+                            f"{mon_:%d.%m.} – {mon_ + _td(days=6):%d.%m.%Y}",
+                 bg=BG, fg=FG, font=("Segoe UI Black", 14)).pack(side="left", padx=10)
+        flat_btn(top_, "›", lambda: shift(1), pady=3).pack(side="left")
+        if mobst.get("week_off", 0):
+            flat_btn(top_, "Diese Woche", lambda: (mobst.__setitem__("week_off", 0), build_week(parent)),
+                     pady=3).pack(side="left", padx=8)
+        t_ = rep_["tot"]
+        if not t_["n"]:
+            clbl(parent, "In dieser Woche gibt es noch keine gespeicherten Sessions.", fg=DIM).pack(anchor="w", pady=10)
+            return
+        hero_ = card(parent)
+        hero_.pack(fill="x", pady=(0, 10))
+        hr_ = tk.Frame(hero_, bg=CARD)
+        hr_.pack(fill="x", padx=18, pady=12)
+        pr_tt_, pr_mu_ = t_["loot"] - t_["cost"], t_["mu"] - t_["cost"]
+        for lab_, val_, col_ in (
+                ("Gewinn (TT)", fmt_ped(pr_tt_, True), pc(pr_tt_ >= 0)),
+                ("Return (TT)", f"{t_['loot'] / t_['cost'] * 100:.1f}%" if t_["cost"] else "—",
+                 pc(t_["loot"] >= t_["cost"])),
+                ("Gewinn inkl. MU", fmt_ped(pr_mu_, True), pc(pr_mu_ >= 0)),
+                ("Return inkl. MU", f"{t_['mu'] / t_['cost'] * 100:.1f}%" if t_["cost"] else "—",
+                 pc(t_["mu"] >= t_["cost"])),
+                ("Spielzeit", fmt_time(t_["dur"]), FG), ("Sessions", str(int(t_["n"])), FG),
+                ("Kosten", f"{t_['cost']:.2f} PED", FG)):
+            f_ = tk.Frame(hr_, bg=CARD)
+            f_.pack(side="left", padx=(0, 28))
+            cap(f_, lab_).pack(anchor="w")
+            tk.Label(f_, text=val_, bg=CARD, fg=col_, font=("Segoe UI Black", 15)).pack(anchor="w")
+        g_ = tk.Frame(parent, bg=BG)
+        g_.pack(fill="both", expand=True)
+        g_.columnconfigure(0, weight=1)
+        g_.columnconfigure(1, weight=1)
+        c1_ = card(g_)
+        c1_.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        cap(c1_, "Nach Tätigkeit").pack(anchor="w", padx=12, pady=(10, 4))
+        cols_ = ("Tätigkeit", "Sessions", "Dauer", "Kosten", "Loot TT", "Return TT", "Return MU")
+        tv_ = ttk.Treeview(c1_, columns=cols_, show="headings", height=max(1, min(6, len(rep_["modes"]))))
+        for c_, w_ in zip(cols_, (100, 65, 70, 75, 75, 75, 75)):
+            tv_.heading(c_, text=c_)
+            tv_.column(c_, width=w_, anchor="w" if c_ == "Tätigkeit" else "e")
+        for m_, a_ in sorted(rep_["modes"].items(), key=lambda kv_: -kv_[1]["cost"]):
+            tv_.insert("", "end", values=(m_, int(a_["n"]), fmt_time(a_["dur"]), f"{a_['cost']:.2f}",
+                                          f"{a_['loot']:.2f}",
+                                          f"{a_['loot'] / a_['cost'] * 100:.0f} %" if a_["cost"] else "—",
+                                          f"{a_['mu'] / a_['cost'] * 100:.0f} %" if a_["cost"] else "—"))
+        tv_.pack(fill="x", padx=12, pady=(0, 10))
+        cap(c1_, "Gewinn je Tag (TT)").pack(anchor="w", padx=12, pady=(4, 4))
+        cv_ = tk.Canvas(c1_, height=120, bg=CARD, highlightthickness=0)
+        cv_.pack(fill="x", padx=12, pady=(0, 12))
+        dn_ = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So") if LANG == "de" else \
+            ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+        def draw_days(_e=None):
+            cv_.delete("all")
+            W_, H_ = max(280, cv_.winfo_width()), 120
+            mx_ = max(0.01, max(abs(v_) for v_ in rep_["days"]))
+            mid_ = H_ / 2
+            bw_ = (W_ - 20) / 7
+            cv_.create_line(0, mid_, W_, mid_, fill=LINE)
+            for i_, v_ in enumerate(rep_["days"]):
+                x0_ = 10 + i_ * bw_ + bw_ * 0.2
+                x1_ = 10 + (i_ + 1) * bw_ - bw_ * 0.2
+                h_ = (H_ / 2 - 18) * abs(v_) / mx_
+                if v_:
+                    cv_.create_rectangle(x0_, mid_ - h_ if v_ > 0 else mid_, x1_, mid_ if v_ > 0 else mid_ + h_,
+                                         fill=GOOD if v_ > 0 else BAD, outline="")
+                    cv_.create_text((x0_ + x1_) / 2, mid_ - h_ - 7 if v_ > 0 else mid_ + h_ + 7,
+                                    text=f"{v_:+.2f}", fill=DIM, font=("Segoe UI", 7))
+                cv_.create_text((x0_ + x1_) / 2, H_ - 4, anchor="s", fill=DIM, font=("Segoe UI", 8), text=dn_[i_])
+        cv_.bind("<Configure>", draw_days)
+        cv_.after(50, draw_days)
+        c2_ = card(g_)
+        c2_.grid(row=0, column=1, sticky="nsew")
+        ss_ = sorted(rep_["sessions"], key=lambda r_: r_["profit"])
+        cap(c2_, "Beste & schlechteste Session").pack(anchor="w", padx=12, pady=(10, 4))
+        for lab_, r_ in (("Beste", ss_[-1]), ("Schlechteste", ss_[0])):
+            f_ = tk.Frame(c2_, bg=CARD2, cursor="hand2")
+            f_.pack(fill="x", padx=12, pady=3)
+            t1_ = tk.Label(f_, text=f"{tr(lab_)}: {r_['name'] or r_['mode']} · {r_['started'][:16]} · "
+                                    f"{fmt_time(r_['dur'])}", bg=CARD2, fg=FG, font=("Segoe UI Semibold", 9),
+                           anchor="w")
+            t1_.pack(fill="x", padx=10, pady=(5, 0))
+            t2_ = tk.Label(f_, text=fmt_ped(r_["profit"], True)
+                           + (f"  ·  Return {r_['loot'] / r_['cost'] * 100:.0f} %" if r_["cost"] else ""),
+                           bg=CARD2, fg=pc(r_["profit"] >= 0), font=("Segoe UI Black", 12), anchor="w")
+            t2_.pack(fill="x", padx=10, pady=(0, 5))
+            for w__ in (f_, t1_, t2_):
+                w__.bind("<Button-1>", lambda e, sid_=r_["id"]: (show_page("sessions"),
+                                                                 q.put(("open_session", sid_))))
+            if len(ss_) == 1:
+                break
+        cap(c2_, "Top-Skills der Woche").pack(anchor="w", padx=12, pady=(12, 4))
+        for sk_, v_ in rep_["skills"].most_common(6):
+            rw_ = tk.Frame(c2_, bg=CARD)
+            rw_.pack(fill="x", padx=12)
+            clbl(rw_, sk_, font=("Segoe UI", 9)).pack(side="left")
+            clbl(rw_, f"+{v_:.2f}", fg=GOOD, font=("Segoe UI Semibold", 9)).pack(side="right")
+        if not rep_["skills"]:
+            clbl(c2_, "–", fg=DIM).pack(anchor="w", padx=12)
+        cap(c2_, "Sonstiges").pack(anchor="w", padx=12, pady=(12, 4))
+        inv_ = rep_["inv"]
+        for lab_, val_ in (("Kills", str(int(t_["kills"]))), ("Globals", str(int(t_["globals"]))),
+                           ("Mining-Claims", str(int(t_["claims"]))),
+                           ("Missionen erledigt", str(rep_.get("missions", 0))),
+                           ("Inventarwert (TT)", f"{inv_[0]:.2f} → {inv_[1]:.2f} PED ({inv_[1] - inv_[0]:+.2f})"
+                            if inv_ else "–")):
+            rw_ = tk.Frame(c2_, bg=CARD)
+            rw_.pack(fill="x", padx=12)
+            clbl(rw_, lab_, fg=DIM, font=("Segoe UI", 9)).pack(side="left")
+            clbl(rw_, val_, font=("Segoe UI Semibold", 9)).pack(side="right")
+        tk.Frame(c2_, bg=CARD, height=10).pack()
+
+    def contrib_id():
+        if not cfg.get("contrib_id"):
+            import uuid
+            cfg["contrib_id"] = uuid.uuid4().hex[:12]
+            save_config(cfg)
+        return cfg["contrib_id"]
+
+    def community_fetch(force=False):
+        """Gemeinsame Mob-Datenbank von GitHub laden (hoechstens 1x am Tag)."""
+        try:
+            if not force and COMMUNITY_CACHE.exists() and time.time() - COMMUNITY_CACHE.stat().st_mtime < 86400:
+                return
+            req = urllib.request.Request(COMMUNITY_URL, headers={"User-Agent": APP_NAME})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw_ = r.read()
+            d_ = json.loads(raw_.decode("utf-8"))
+            if isinstance(d_, dict) and isinstance(d_.get("parts"), dict):
+                COMMUNITY_CACHE.write_bytes(raw_)
+        except Exception:
+            pass
+    threading.Thread(target=community_fetch, daemon=True).start()
+
+    def mob_source_data(src_):
+        """-> (stats wie mob_stats(), {mob: aggregat} fuer Drops/Skills oder None = eigene DB, spieler)"""
+        if src_ == "mine":
+            return mob_stats(), None, 1
+        parts_ = {}
+        for f_ in (COMMUNITY_CACHE, COMMUNITY_FILE):
+            for pid_, p_ in ((community_load(f_) or {}).get("parts") or {}).items():
+                if pid_ not in parts_ or (p_.get("updated") or "") > (parts_[pid_].get("updated") or ""):
+                    parts_[pid_] = p_
+        parts_.pop(contrib_id(), None)
+        if src_ == "both":
+            parts_[contrib_id()] = {"mobs": mob_export_part()}
+        agg_, players_ = community_sum(parts_)
+        rows_ = sorted(((m_, a_["kills"], a_["tt"], a_["tt"], a_["cost"], a_["skill"], "", a_["best"])
+                        for m_, a_ in agg_.items() if a_["kills"]), key=lambda r_: -r_[1])
+        return rows_, agg_, players_
+
+    def mob_export():
+        p_ = APP_DIR / f"mob_daten_{contrib_id()}.json"
+        d_ = community_merge(None, contrib_id(), mob_export_part())
+        p_.write_text(json.dumps(d_, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        set_status(f"Mob-Daten exportiert: {p_.name} – per Discord an Pax schicken")
+        if os.name == "nt":
+            try:
+                subprocess.Popen(["explorer", "/select,", str(p_)])
+            except OSError:
+                pass
+
+    def mob_collect(parent):
+        fs_ = filedialog.askopenfilenames(title="Mob-Daten von Testern einsammeln",
+                                          filetypes=[("Mob-Daten", "*.json"), ("Alle", "*.*")])
+        if not fs_:
+            return
+        base_ = community_load(COMMUNITY_FILE) or community_load(COMMUNITY_CACHE)
+        n_ = 0
+        for f_ in fs_:
+            d_ = community_load(f_)
+            for pid_, p_ in ((d_ or {}).get("parts") or {}).items():
+                base_ = community_merge(base_, pid_, p_.get("mobs") or {}, p_.get("updated"))
+                n_ += 1
+        base_ = community_merge(base_, contrib_id(), mob_export_part())     # eigene Daten aktuell dazu
+        COMMUNITY_FILE.write_text(json.dumps(base_, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        messagebox.showinfo("Mob-Datenbank", f"{n_} Beiträge übernommen ({len(base_['parts'])} Spieler gesamt).\n\n"
+                                             f"Die Datei „{COMMUNITY_FILE.name}“ kommt beim nächsten Update mit auf "
+                                             "GitHub – dann haben alle Tester die gemeinsamen Daten.")
+        build_mobs(parent)
 
     def build_mobs(parent):
         for w in parent.winfo_children():
             w.destroy()
         parent.columnconfigure(1, weight=1)
+        src_ = mobst.get("src", "mine")
+        top_ = tk.Frame(parent, bg=BG)
+        top_.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        for k_, t_ in (("mine", "Meine Daten"), ("community", "Community"), ("both", "Beides")):
+            l_ = tk.Label(top_, text=t_, bg="#22262d" if k_ == src_ else CARD, fg=FG if k_ == src_ else DIM,
+                          padx=14, pady=6, cursor="hand2", font=("Segoe UI Semibold", 9))
+            l_.pack(side="left", padx=(0, 4))
+            l_.bind("<Button-1>", lambda e, k__=k_: (mobst.__setitem__("src", k__), build_mobs(parent)))
+        flat_btn(top_, "⇩ Beiträge einsammeln", lambda: mob_collect(parent), pady=4).pack(side="right")
+        flat_btn(top_, "⇪ Meine Mob-Daten exportieren", mob_export, pady=4).pack(side="right", padx=8)
+        st_, agg_, players_ = mob_source_data(src_)
         lc = card(parent)
-        lc.grid(row=0, column=0, sticky="nsw", padx=(0, 10))
-        st_ = mob_stats()
-        cap(lc, f"{len(st_)} Mobs · {sum(r[1] for r in st_)} Kills").pack(anchor="w", padx=12, pady=(10, 4))
+        lc.grid(row=1, column=0, sticky="nsw", padx=(0, 10))
+        cap(lc, f"{len(st_)} Mobs · {sum(r[1] for r in st_)} Kills"
+                + (f" · {players_} Spieler" if src_ != "mine" else "")).pack(anchor="w", padx=12, pady=(10, 4))
         cols = ("Mob", "Kills", "Ø Loot TT", "Return TT", "Ø Kosten", "Skill/Kill", "Skill/100 PED")
-        tv = ttk.Treeview(lc, columns=cols, show="headings", height=24)
+        tv = ttk.Treeview(lc, columns=cols, show="headings", height=24, selectmode="extended")
         for c_, w_ in zip(cols, (170, 45, 70, 70, 65, 60, 80)):
             tv.heading(c_, text=c_)
             tv.column(c_, width=w_, anchor="w" if c_ == "Mob" else "e")
@@ -7037,7 +9127,7 @@ def run_gui():
         bb = tk.Frame(lc, bg=CARD)
         bb.pack(fill="x", padx=12, pady=(0, 10))
         rc = tk.Frame(parent, bg=BG)
-        rc.grid(row=0, column=1, sticky="nsew")
+        rc.grid(row=1, column=1, sticky="nsew")
 
         def show_(mob):
             for w in rc.winfo_children():
@@ -7066,7 +9156,13 @@ def run_gui():
                 tk.Label(f, text=v, bg=CARD, fg=c, font=("Segoe UI Black", 14)).pack(anchor="w")
             dc = card(rc)
             dc.pack(fill="both", expand=True)
-            nk, drops = mob_drops(mob)
+            if agg_ is None:
+                nk, drops = mob_drops(mob)
+            else:
+                a_ = agg_.get(mob) or {}
+                nk = a_.get("kills", 0)
+                drops = sorted(((it_, d_[0], d_[1], d_[2]) for it_, d_ in (a_.get("drops") or {}).items()),
+                               key=lambda r_: -r_[1])
             cap(dc, f"Drop-Tabelle aus {nk} Kills").pack(anchor="w", padx=14, pady=(10, 4))
             dcols = ("Item", "Drop-Chance", "Ø Menge", "Ø TT je Drop", "Anteil am Loot")
             dt = ttk.Treeview(dc, columns=dcols, show="headings", height=14)
@@ -7082,7 +9178,8 @@ def run_gui():
                  fg=DIM, font=("Segoe UI", 8)).pack(anchor="w", padx=14, pady=(0, 10))
             skc = card(rc)
             skc.pack(fill="x", pady=(10, 0))
-            sks = mob_skills(mob)
+            sks = mob_skills(mob) if agg_ is None else sorted(((agg_[mob]["skills"] or {}).items()),
+                                                                key=lambda kv_: -kv_[1])
             cap(skc, "Skills an diesem Mob (je 100 PED Einsatz)").pack(anchor="w", padx=14, pady=(10, 4))
             for sk_, v_ in sks[:10]:
                 rf = tk.Frame(skc, bg=CARD)
@@ -7111,11 +9208,123 @@ def run_gui():
             if sel and messagebox.askyesno("Löschen?", f"Alle Kills von „{sel[0]}“ aus der Mob-Datenbank löschen?"):
                 mob_delete(sel[0])
                 build_mobs(parent)
-        flat_btn(bb, "✎ Umbenennen / Zusammenführen", rename_, pady=2).pack(side="left")
-        flat_btn(bb, "🗑", delete_, fg=BAD, pady=2).pack(side="left", padx=6)
+        def merge_():
+            sel_ = list(tv.selection())
+            if not sel_:
+                messagebox.showinfo("In anderen Mob verschieben", "Erst links einen oder mehrere Mobs markieren (Strg/Shift).")
+                return
+            others_ = [r_[0] for r_ in st_ if r_[0] not in sel_]
+            w_ = tk.Toplevel(root)
+            w_.title("In anderen Mob verschieben")
+            w_.configure(bg=BG)
+            w_.attributes("-topmost", True)
+            clbl(w_, "Alle Kills (mit Loot und Skills) von: " + ", ".join(sel_), fg=FG, font=("Segoe UI", 9),
+                 wraplength=420, justify="left").pack(anchor="w", padx=12, pady=(12, 4))
+            cap(w_, "verschieben nach (Mob wählen oder neuen Namen tippen)").pack(anchor="w", padx=12)
+            tgt_ = tk.StringVar(value=others_[0] if others_ else "")
+            cb_ = ttk.Combobox(w_, textvariable=tgt_, values=others_, width=34)
+            cb_.pack(anchor="w", padx=12, pady=4)
+
+            def go_():
+                new_ = tgt_.get().strip()
+                if not new_:
+                    return
+                for o_ in sel_:
+                    if o_ != new_:
+                        mob_rename(o_, new_)
+                w_.destroy()
+                set_status(f"{len(sel_)} Mob(s) nach „{new_}“ verschoben")
+                build_mobs(parent)
+            flat_btn(w_, "⇒ Verschieben", go_, pady=3).pack(anchor="e", padx=12, pady=(4, 12))
+        if src_ == "mine":
+            rcm_ = card(parent)
+            rcm_.grid(row=2, column=1, sticky="nsew", pady=(10, 0))
+            hd_ = tk.Frame(rcm_, bg=CARD)
+            hd_.pack(fill="x", padx=12, pady=(10, 4))
+            cap(hd_, "🎯 Welcher Mob lohnt sich?").pack(side="left")
+            los_ = ["Alle Loadouts"] + sorted(n_ for n_, l_ in loadouts.items()
+                                              if (l_.get("mode") or "Hunting") == "Hunting")
+            cur_s_ = state["session"]
+            cur_lo_ = cur_s_.loadout if cur_s_ and cur_s_.loadout in los_ else "Alle Loadouts"
+            lov_ = tk.StringVar(value=mobst.get("rec_lo") if mobst.get("rec_lo") in los_ else cur_lo_)
+            goal_ = tk.StringVar(value=mobst.get("rec_goal", "both"))
+            for k_, t_ in (("ret", "Return"), ("skill", "Skill"), ("both", "Beides")):
+                tk.Radiobutton(hd_, text=t_, variable=goal_, value=k_, bg=CARD, fg=FG, selectcolor=CARD2,
+                               activebackground=CARD, command=lambda: (mobst.__setitem__("rec_goal", goal_.get()),
+                                                                       fill_rec())).pack(side="right")
+            cbl_ = ttk.Combobox(hd_, textvariable=lov_, values=los_, state="readonly", width=24)
+            cbl_.pack(side="right", padx=8)
+            rcols_ = ("Mob", "Kills", "Return MU", "Return TT", "Skill/100 PED", "Kosten/Kill", "Loot/Kill",
+                      "Sicherheit")
+            rv_ = ttk.Treeview(rcm_, columns=rcols_, show="headings", height=6)
+            for c_, w_ in zip(rcols_, (170, 50, 75, 75, 90, 80, 75, 75)):
+                rv_.heading(c_, text=c_)
+                rv_.column(c_, width=w_, anchor="w" if c_ == "Mob" else "e")
+            rv_.tag_configure("top", foreground=GOOD)
+            rv_.tag_configure("low", foreground=DIM)
+            rv_.pack(fill="x", padx=12, pady=(0, 4))
+            rec_l_ = clbl(rcm_, "", font=("Segoe UI Semibold", 9))
+            rec_l_.pack(anchor="w", padx=12, pady=(0, 2))
+            clbl(rcm_, "Nur Mobs mit mind. 5 Kills. Sicherheit: gering < 15, mittel < 50, hoch ab 50 Kills. "
+                       "Beides = Return + Skill gleich gewichtet.", fg=DIM, font=("Segoe UI", 8)).pack(
+                anchor="w", padx=12, pady=(0, 10))
+
+            def fill_rec(_=None):
+                mobst["rec_lo"] = lov_.get()
+                rv_.delete(*rv_.get_children())
+                rec_ = mob_recommend(None if lov_.get() == "Alle Loadouts" else lov_.get())
+                if not rec_:
+                    rec_l_.config(text="Noch zu wenige Kills mit diesem Loadout.", fg=DIM)
+                    return
+                mr_ = max(r_["ret_mu"] for r_ in rec_) or 1
+                ms_ = max(r_["skill100"] for r_ in rec_) or 1
+                g_ = goal_.get()
+                key_ = (lambda r_: r_["ret_mu"]) if g_ == "ret" else (lambda r_: r_["skill100"]) if g_ == "skill" \
+                    else (lambda r_: r_["ret_mu"] / mr_ + r_["skill100"] / ms_)
+                rec_.sort(key=key_, reverse=True)
+                for i_, r_ in enumerate(rec_):
+                    rv_.insert("", "end", tags=("top",) if i_ == 0 else (("low",) if r_["sure"] == "gering" else ()),
+                               values=(r_["mob"], r_["kills"], f"{r_['ret_mu']:.0f} %", f"{r_['ret_tt']:.0f} %",
+                                       f"{r_['skill100']:.2f}", f"{r_['cost_kill']:.3f}", f"{r_['loot_kill']:.3f}",
+                                       tr(r_["sure"])))
+                b_ = rec_[0]
+                rec_l_.config(text=f"Empfehlung: {b_['mob']} – {b_['ret_mu']:.0f} % Return, "
+                                   f"{b_['skill100']:.2f} Skill pro 100 PED (Sicherheit {tr(b_['sure'])})",
+                              fg=GOOD if b_["sure"] != "gering" else ACC)
+            cbl_.bind("<<ComboboxSelected>>", fill_rec)
+            fill_rec()
+            sw_ = sweat_stats()
+            if sw_:
+                swc_ = card(parent)
+                swc_.grid(row=2, column=0, sticky="nsew", padx=(0, 10), pady=(10, 0))
+                cap(swc_, "💧 Swunten – bester Mob").pack(anchor="w", padx=12, pady=(10, 4))
+                scols_ = ("Mob", "Pulls", "Flaschen", "Ø/Pull", "Flaschen/h")
+                sv_ = ttk.Treeview(swc_, columns=scols_, show="headings", height=min(6, len(sw_)))
+                for c_, w_ in zip(scols_, (170, 55, 70, 60, 80)):
+                    sv_.heading(c_, text=c_)
+                    sv_.column(c_, width=w_, anchor="w" if c_ == "Mob" else "e")
+                rk_ = sorted(sw_.items(), key=lambda kv_: -(kv_[1]["bottles"] / (kv_[1]["secs"] / 3600)
+                                                           if kv_[1]["secs"] > 120 else 0))
+                for m_, a_ in rk_:
+                    sv_.insert("", "end", values=(m_, a_["pulls"], f"{a_['bottles']:g}",
+                                                  f"{a_['bottles'] / a_['pulls']:.1f}",
+                                                  f"{a_['bottles'] / (a_['secs'] / 3600):.0f}" if a_["secs"] > 120 else "–"))
+                sv_.pack(fill="x", padx=12, pady=(0, 4))
+                clbl(swc_, "Flaschen/h = nur die Zeit, in der du an diesem Mob geschwitzt hast (Pausen > 45 s zählen "
+                           "nicht). Wird ab jetzt bei jedem Pull mitgeschrieben.", fg=DIM, font=("Segoe UI", 8),
+                     wraplength=430, justify="left").pack(anchor="w", padx=12, pady=(0, 10))
+            flat_btn(bb, "✎ Umbenennen / Zusammenführen", rename_, pady=2).pack(side="left")
+            flat_btn(bb, "⇒ In anderen Mob", merge_, pady=2).pack(side="left", padx=(6, 0))
+            flat_btn(bb, "🗑", delete_, fg=BAD, pady=2).pack(side="left", padx=6)
+        else:
+            clbl(bb, "Community = Daten aller Tester (anonym). Kommt mit jedem Update neu.", fg=DIM,
+                 font=("Segoe UI", 8)).pack(side="left")
         tv.bind("<<TreeviewSelect>>", lambda e: show_(tv.selection()[0]) if tv.selection() else None)
         if st_:
             show_(st_[0][0])
+        elif src_ != "mine":
+            clbl(rc, "Noch keine Community-Daten. Sie kommen mit dem nächsten Update von GitHub.", fg=DIM,
+                 wraplength=600, justify="left").pack(anchor="w", padx=10, pady=10)
         else:
             clbl(rc, "Noch keine Kills mit Mob gespeichert. Beim Jagen liest der Tracker die Namensschilder "
                      "(z. B. „L0 Sabakuma Hatchling“) vom Bildschirm und ordnet jeden Kill samt Loot und Skills "
@@ -7501,6 +9710,76 @@ def run_gui():
             save_loadouts(loadouts)
         cfg["fix_probe_1"] = True
         save_config(cfg)
+    if not cfg.get("fix_multis_1"):
+        # einmalig: nachgebildete Durchschnitts-Kills (gleicher Multiplikator am Stueck) aus den Statistiken nehmen
+        try:
+            con_ = db_init()
+            for sid_, sm_ in con_.execute("SELECT id, summary FROM sessions WHERE summary IS NOT NULL").fetchall():
+                try:
+                    d_ = json.loads(sm_)
+                except (TypeError, ValueError):
+                    continue
+                ml_ = d_.get("kill_multis") or []
+                out_, i_ = [], 0
+                while i_ < len(ml_):
+                    j_ = i_
+                    while j_ < len(ml_) and ml_[j_] == ml_[i_]:
+                        j_ += 1
+                    if j_ - i_ < 5:
+                        out_.extend(ml_[i_:j_])
+                    i_ = j_
+                if len(out_) != len(ml_):
+                    d_["kill_multis"] = out_
+                    con_.execute("UPDATE sessions SET summary=? WHERE id=?", (json.dumps(d_, ensure_ascii=False), sid_))
+            con_.commit()
+            con_.close()
+        except Exception as e_:
+            _mlog("fix_multis_1", e_)
+        cfg["fix_multis_1"] = True
+        save_config(cfg)
+    if not cfg.get("fix_mob_lo_1"):
+        # einmalig: Loadout alter Kills aus den Loadout-Abschnitten der Sessions nachtragen
+        try:
+            con_ = mob_db()
+            ses_ = {}
+            for st_, sm_, lo_ in con_.execute("SELECT started, summary, loadout FROM sessions").fetchall():
+                try:
+                    d_ = json.loads(sm_ or "{}")
+                except ValueError:
+                    d_ = {}
+                ses_[st_] = (d_.get("loadout_spans") or [], lo_)
+            for kid_, ts_, key_ in con_.execute("SELECT id, ts, session FROM mob_kills WHERE loadout IS NULL").fetchall():
+                sp_, lo_ = ses_.get(key_, ([], None))
+                try:
+                    el_ = (datetime.strptime(ts_, "%Y-%m-%d %H:%M:%S")
+                           - datetime.strptime(key_, "%Y-%m-%d %H:%M:%S")).total_seconds()
+                except (TypeError, ValueError):
+                    el_ = None
+                nm_ = lo_
+                if el_ is not None:
+                    for t0_, n__ in sp_:
+                        if t0_ <= el_:
+                            nm_ = n__
+                if nm_:
+                    con_.execute("UPDATE mob_kills SET loadout=? WHERE id=?", (nm_, kid_))
+            con_.commit()
+            con_.close()
+        except Exception as e_:
+            _mlog("fix_mob_lo_1", e_)
+        cfg["fix_mob_lo_1"] = True
+        save_config(cfg)
+    if not cfg.get("fix_track_16k"):
+        # einmalig: Fehlmessung 16000/16000 (fuehrte zum falschen Wechsel auf Arkadia) aus der Spur nehmen
+        try:
+            con_ = mine_db()
+            con_.execute("DELETE FROM mining_track WHERE x=16000 AND y=16000")
+            con_.commit()
+            con_.close()
+            mstate["track"].clear()
+        except Exception as e_:
+            _mlog("fix_track_16k", e_)
+        cfg["fix_track_16k"] = True
+        save_config(cfg)
     if not cfg.get("fix_track_inst_1"):
         # einmalig: Spur-Punkte aus Instanzen/Hoehlen (eigene Koordinaten) und OCR-Ausreisser von der Planetenkarte nehmen
         try:
@@ -7562,10 +9841,21 @@ def run_gui():
                              "z": float(z) if z is not None else None, "src": src, "t": time.time()}
             mining_pos_label()
             return
-        planet = pl_
         if pl_ != cfg.get("planet") and pl_ in RIPCRAZE_MAPS and "OCR" in src:
+            # Planetenwechsel erst nach 5 stimmigen Messungen hintereinander (Instanzen koennen in fremde
+            # Kartenbereiche fallen, z. B. 16000/16000)
+            c_ = mstate.get("planet_cand")
+            mstate["planet_cand"] = (pl_, (c_[1] + 1) if c_ and c_[0] == pl_ else 1)
+            if mstate["planet_cand"][1] < 5:
+                mstate["pos"] = {"planet": INSTANCE_ZONE, "x": float(x), "y": float(y),
+                                 "z": float(z) if z is not None else None, "src": src, "t": time.time()}
+                mining_pos_label()
+                return
             cfg["planet"] = pl_
             save_config(cfg)
+            set_status(f"Planet gewechselt: {pl_}")
+        mstate["planet_cand"] = None
+        planet = pl_
         if "OCR" in src:
             tr = mstate["track"]
             last = tr[-1] if tr else None
@@ -9419,7 +11709,9 @@ def run_gui():
     SLOT_GROUPS = {"Hunting": ["Waffe", "Amp", "Scope/Sight", "Heilung", "Rüstung (pro Treffer)", "Sonstiges"],
                    "Mining": ["Finder", "Finder-Amp", "Extraktor", "Sonstiges"],
                    "Fishing": ["Angelrute", "Blank", "Rolle (Reel)", "Schnur", "Lure/Köder", "Sonstiges"],
-                   "Crafting": ["Sonstiges"]}
+                   "Crafting": ["Sonstiges"],
+                   "Space": ["Waffe", "Amp", "Scope/Sight", "Heilung", "Sonstiges"],
+                   "Harvesting": ["Harvester", "Sonstiges"], "Handel": ["Sonstiges"]}
     SLOT_HINT = {"Waffe": "pro Schuss", "Amp": "pro Schuss", "Scope/Sight": "pro Schuss",
                  "Heilung": "pro Heilung", "Rüstung (pro Treffer)": "pro erlittenem Treffer",
                  "Finder": "pro Drop (nur Decay – Sonden rechnet der Tracker selbst: Erz 2, Enmatter 1)", "Finder-Amp": "pro Drop", "Extraktor": "pro Abbau (jede Ausbeute aus einem Claim) – nicht pro Drop",
@@ -9489,6 +11781,111 @@ def run_gui():
             pass
         q.put(("purchase_hist", found))
 
+    def activity_window():
+        w_ = tk.Toplevel(root)
+        w_.title("Auswertung je Tätigkeit")
+        w_.configure(bg=BG)
+        w_.geometry("900x560")
+        modes_, tools_, harv_ = activity_report()
+        cap(w_, "📊 AUSWERTUNG JE TÄTIGKEIT UND WERKZEUG").pack(anchor="w", padx=12, pady=(10, 4))
+        cols_ = ("Tätigkeit / Werkzeug", "Sessions", "Dauer", "Kosten", "Loot", "Return", "Bilanz")
+        tv_ = ttk.Treeview(w_, columns=cols_, show="headings", height=22)
+        for c_, wd_ in zip(cols_, (330, 70, 80, 90, 90, 80, 90)):
+            tv_.heading(c_, text=c_)
+            tv_.column(c_, width=wd_, anchor="w" if c_ == cols_[0] else "e")
+        tv_.tag_configure("head", foreground=ACC)
+        tv_.tag_configure("pos", foreground=GOOD)
+        tv_.tag_configure("neg", foreground=BAD if "BAD" in globals() else FG)
+        tv_.pack(fill="both", expand=True, padx=12, pady=4)
+
+        def ret_(c, l):
+            return f"{l / c * 100:.1f}%" if c > 0 else "–"
+
+        def tag_(c, l):
+            return ("pos",) if l >= c else ("neg",)
+        for mode_, m_ in sorted(modes_.items(), key=lambda kv: -kv[1]["cost"]):
+            hh_ = f"{int(m_['dur'] // 3600)}h {int(m_['dur'] % 3600 // 60):02d}m"
+            tv_.insert("", "end", values=(mode_, m_["n"], hh_, f"{m_['cost']:.2f}", f"{m_['loot']:.2f}",
+                                          ret_(m_["cost"], m_["loot"]), f"{m_['loot'] - m_['cost']:+.2f}"), tags=("head",))
+            for (md_, nm_), t_ in sorted(tools_.items(), key=lambda kv: -kv[1]["cost"]):
+                if md_ == mode_ and t_["cost"] > 0:
+                    tv_.insert("", "end", values=("    " + nm_, "", f"{t_['act']} Akt.", f"{t_['cost']:.2f}",
+                                                  f"{t_['loot']:.2f}", ret_(t_["cost"], t_["loot"]),
+                                                  f"{t_['loot'] - t_['cost']:+.2f}"), tags=tag_(t_["cost"], t_["loot"]))
+        if harv_:
+            tv_.insert("", "end", values=("Ernte (Zusatz in allen Sessions)", "", "", "", "", "", ""), tags=("head",))
+            for nm_, t_ in sorted(harv_.items(), key=lambda kv: -kv[1]["att"]):
+                tv_.insert("", "end", values=("    " + nm_, "", f"{t_['att']} Vers.", f"{t_['cost']:.2f}",
+                                              f"{t_['loot']:.2f}", ret_(t_["cost"], t_["loot"]),
+                                              f"{t_['loot'] - t_['cost']:+.2f}"), tags=tag_(t_["cost"], t_["loot"]))
+        clbl(w_, "Loot/Return je Werkzeug = TT-Loot, der während seiner Nutzung anfiel; Ernte ab dieser Version.",
+             font=("Segoe UI", 8), justify="left").pack(anchor="w", padx=12, pady=(0, 8))
+
+    def weapon_compare_window():
+        w_ = tk.Toplevel(root)
+        w_.title("Waffen-Vergleich")
+        w_.configure(bg=BG)
+        w_.geometry("1120x520")
+        top_ = tk.Frame(w_, bg=BG)
+        top_.pack(fill="x", padx=12, pady=(10, 4))
+        cap(top_, "⚖ WAFFEN-VERGLEICH").pack(side="left")
+        con_ = mob_db()
+        mobs_ = [r_[0] for r_ in con_.execute("SELECT mob, COUNT(*) c FROM mob_kills GROUP BY mob ORDER BY c DESC")
+                 if r_[0] and mob_name_plausible(r_[0])]
+        con_.close()
+        mv_ = tk.StringVar(value=mobs_[0] if mobs_ else "Alle Mobs")
+        cb_ = ttk.Combobox(top_, textvariable=mv_, values=["Alle Mobs"] + mobs_, state="readonly", width=28)
+        cb_.pack(side="right")
+        cap(top_, "Mob").pack(side="right", padx=6)
+        cols_ = ("Loadout", "Kills", "Return TT", "Return MU", "Kosten/Kill", "Loot/Kill", "Skill/100 PED",
+                 "Trefferquote", "Crit", "Ø Schaden", "DPP", "Sicherheit")
+        tv_ = ttk.Treeview(w_, columns=cols_, show="headings", height=12)
+        for c_, wd_ in zip(cols_, (230, 50, 75, 75, 80, 75, 90, 85, 55, 75, 55, 75)):
+            tv_.heading(c_, text=c_)
+            tv_.column(c_, width=wd_, anchor="w" if c_ == "Loadout" else "e")
+        tv_.tag_configure("best", foreground=GOOD)
+        tv_.tag_configure("low", foreground=DIM)
+        tv_.pack(fill="both", expand=True, padx=12, pady=4)
+        res_l_ = clbl(w_, "", font=("Segoe UI Semibold", 9), justify="left")
+        res_l_.pack(anchor="w", padx=12, pady=(2, 2))
+        clbl(w_, "Return, Kosten, Loot und Skill je Kill kommen aus der Mob-Datenbank (nach Mob gefiltert). "
+                 "Trefferquote, Crit, Schaden und DPP (Schaden pro PEC Waffenkosten) werden ab dieser Version je "
+                 "Loadout mitgeschrieben und gelten für alle Mobs. Sicherheit: gering < 15, mittel < 50, hoch ab 50 Kills.",
+             fg=DIM, font=("Segoe UI", 8), wraplength=1080, justify="left").pack(anchor="w", padx=12, pady=(0, 10))
+
+        def f_(v, fmt, suf=""):
+            return "–" if v is None else (fmt.format(v) + suf)
+
+        def fill_(*_a):
+            for i_ in tv_.get_children():
+                tv_.delete(i_)
+            m_ = mv_.get()
+            rs_ = weapon_compare(None if m_ == "Alle Mobs" else m_, state["session"], loadouts)
+            ok_ = [r_ for r_ in rs_ if r_["kills"] >= 5]
+            best_ret_ = max(ok_, key=lambda r_: r_["ret_mu"] or 0, default=None)
+            dp_ = [r_ for r_ in rs_ if r_["dpp"] is not None]
+            best_dpp_ = max(dp_, key=lambda r_: r_["dpp"], default=None)
+            for r_ in rs_:
+                tag_ = "best" if r_ is best_ret_ or r_ is best_dpp_ else ("low" if r_["kills"] < 5 else "")
+                tv_.insert("", "end", tags=(tag_,), values=(
+                    r_["loadout"], r_["kills"], f_(r_["ret_tt"], "{:.0f}", " %"), f_(r_["ret_mu"], "{:.0f}", " %"),
+                    f_(r_["cost_kill"] and r_["cost_kill"] * 100, "{:.2f}", " PEC"),
+                    f_(r_["loot_kill"] and r_["loot_kill"] * 100, "{:.2f}", " PEC"),
+                    f_(r_["skill100"], "{:.1f}"), f_(r_["hit_rate"], "{:.0f}", " %"),
+                    f_(r_["crit_rate"], "{:.1f}", " %"), f_(r_["dmg_hit"], "{:.1f}"), f_(r_["dpp"], "{:.2f}"),
+                    tr(r_["sure"])))
+            txt_ = []
+            if best_ret_:
+                txt_.append(f"Bester Return: {best_ret_['loadout']} ({best_ret_['ret_mu']:.0f} % MU, "
+                            f"{best_ret_['kills']} Kills, Sicherheit {tr(best_ret_['sure'])})")
+            if best_dpp_:
+                txt_.append(f"Effizienteste Waffe: {best_dpp_['loadout']} (DPP {best_dpp_['dpp']:.2f})")
+            if not txt_:
+                txt_.append("Noch zu wenig Daten – ab 5 Kills je Loadout gibt es eine Empfehlung.")
+            res_l_.config(text="\n".join(txt_))
+        cb_.bind("<<ComboboxSelected>>", fill_)
+        fill_()
+
     def build_loadouts(parent):
         for w in parent.winfo_children():
             w.destroy()
@@ -9502,6 +11899,8 @@ def run_gui():
         hdr = tk.Frame(left, bg=CARD)
         hdr.pack(fill="x", padx=12, pady=(10, 6))
         cap(hdr, "DEINE LOADOUTS").pack(side="left")
+        flat_btn(hdr, "⚖", weapon_compare_window, pady=2, padx=6).pack(side="right", padx=(4, 0))
+        flat_btn(hdr, "📊", activity_window, pady=2, padx=6).pack(side="right", padx=(4, 0))
         flat_btn(hdr, "+ Neu", lambda: lo_select(None, new_mode=mode_var.get()), fg=BLUE, bold=True,
                  pady=2, padx=8).pack(side="right")
         lst = tk.Frame(left, bg=CARD, width=250)
@@ -9509,7 +11908,7 @@ def run_gui():
         active = lo_var.get()
         if not loadouts:
             clbl(lst, "Noch keine Loadouts.\n„+ Neu“ klicken.", fg=DIM, justify="left").pack(anchor="w", padx=6, pady=6)
-        for mode_ in MODES:
+        for mode_ in LOADOUT_MODES:
             names = sorted(n for n, lo in loadouts.items() if lo.get("mode", "Hunting") == mode_)
             if not names:
                 continue
@@ -9561,7 +11960,7 @@ def run_gui():
         ne.pack(side="left", padx=10, ipady=3)
         cap(tf, "MODUS").pack(side="left", padx=(10, 0))
         mv = tk.StringVar(value=mode_)
-        mcb = ttk.Combobox(tf, textvariable=mv, values=MODES, width=10, state="readonly")
+        mcb = ttk.Combobox(tf, textvariable=mv, values=LOADOUT_MODES, width=11, state="readonly")
         mcb.pack(side="left", padx=8)
         lstate["name_e"], lstate["mode_v"] = ne, mv
         dirty_l = clbl(tf, "", fg=ACC, font=("Segoe UI", 8))
@@ -9822,7 +12221,8 @@ def run_gui():
                 pass
         act, heal, armor = loadout_costs({"items": items})
         mode_ = lstate["mode_v"].get() if lstate.get("mode_v") else mode_var.get()
-        unit = {"Mining": "Drop", "Fishing": "Wurf/Fang", "Crafting": "Klick"}.get(mode_, "Schuss")
+        unit = {"Mining": "Drop", "Fishing": "Wurf/Fang", "Crafting": "Klick", "Harvesting": "Versuch",
+                "Handel": "Aktion"}.get(mode_, "Schuss")
         lines = []
         if act > 0:
             lines.append(f"≈ {1 / act:,.0f} {unit}s pro PED".replace(",", "."))
@@ -9966,13 +12366,34 @@ def run_gui():
                     if parser.register_drop(datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"), fn_, s_, "key"):
                         set_status(f"Drop gezählt (Taste {cfg.get('survey_key', 'E')}) – {s_.actions} Drops")
             elif kind == "equipped":
-                equip_switch(payload)
+                if not fap_check(payload):
+                    equip_switch(payload)
+            elif kind == "auto_cost":
+                auto_cost_set(*payload)
+            elif kind == "equip_quick":
+                equip_quick_done(payload)
+            elif kind == "upd_prog":
+                upd_l.config(text=tr("⬇ Lade Update …") + f" {payload * 100:.0f} %")
+            elif kind == "upd_done":
+                ok_, msg_, exe_ = payload
+                state["updating"] = False
+                set_status(msg_)
+                upd_l.config(text=tr(msg_))
+                if ok_ and exe_:
+                    root.after(800, lambda: restart_tracker("Update", new_exe=exe_))
             elif kind == "equip_new":
                 equip_new(payload)
             elif kind == "equip_att":
                 equip_att(payload)
             elif kind == "mob_seen":
                 mob_seen(payload)
+            elif kind == "prog_done":
+                cfg["fix_prog_1"] = True
+                save_config(cfg)
+                if payload and any(payload):
+                    set_status(f"Missionen/Tiers aus dem chat.log übernommen: {payload[0]} Missions-, {payload[1]} Tier-Einträge")
+                if state.get("page") == "prog":
+                    build_prog(pages["prog"])
             elif kind == "mob_names":
                 mobst["known"] = payload
             elif kind == "mu_tt":
@@ -10029,9 +12450,25 @@ def run_gui():
                     elif "You received" in payload and FISH_RE.search(payload.split("You received", 1)[1].split(" x (")[0]):
                         mode_var.set("Fishing")
                     start_session(auto=True)
+                s_h_ = state["session"]
+                if s_h_ and s_h_.ended is None and s_h_.harv_lo != (state.get("harv_lo") or ""):
+                    sync_harvest()
+                if ("Mission" in payload or "reached tier" in payload) and prog_record(payload):
+                    if state.get("page") == "prog":
+                        state["prog_dirty"] = True
                 ev = parser.feed(payload, state["session"])
                 if ev:
                     feed_add(ev)
+                    if ev not in ("global", "trade", "pos"):
+                        state["last_own_line"] = time.time()
+                if ev in ("hit", "miss"):
+                    equip_quick_scan()
+                elif ev == "sweat":
+                    equip_quick_scan(shot=False)
+                if ev == "armor_set":
+                    while parser.armor_q:
+                        onoff_, nm_ = parser.armor_q.popleft()
+                        armor_detected(nm_ if onoff_ == "on" else None)
                 if ev == "own_global":
                     s_ = state["session"]
                     if s_ and s_.globals:
@@ -10058,7 +12495,18 @@ def run_gui():
                     if state.get("warned_item") != it_:
                         state["warned_item"] = it_
                         toast("Zustand", _t[11:], it_[:26], ("Limitiert (L) – kann nicht repariert werden, bald leer!"
-                                                            if lim else "Bitte bald reparieren"), (), BAD, hero=True)
+                                                            if lim else "Bitte bald reparieren"), (), BAD, hero=True,
+                              force=True)
+                elif ev == "sweat":
+                    try:   # Pull dem gerade geschwitzten Mob zuordnen (Namensschild, max. 60 s alt)
+                        mob_ = mobst["cur"] if mobst.get("cur") and time.time() - mobst.get("t", 0) < 60 else None
+                        con_ = mob_db()
+                        con_.execute("INSERT INTO sweat_log VALUES(?,?,?,?)",
+                                     (time.time(), session_key(), mob_, float(getattr(parser, "last_sweat_qty", 0))))
+                        con_.commit()
+                        con_.close()
+                    except sqlite3.Error:
+                        pass
                 elif ev == "fish":
                     on_fish_event()
                     if parser.last_fish:
@@ -10287,9 +12735,22 @@ def run_gui():
                                     "account.entropiauniverse.com → Inventory → „COPY CSV“ klicken, dann hier "
                                     "nochmal auf „Konto-Import“.", parent=win)
                 return
+            have_ = len(account_inv_map())
+            if have_ >= 20 and len({r__[0] for r__ in rows_i}) < have_ * 0.5:
+                if not messagebox.askyesno(
+                        "Konto-Import – wirklich?",
+                        f"In der Zwischenablage sind nur {len({r__[0] for r__ in rows_i})} Items, bisher hast du "
+                        f"{have_}.\nAlle anderen würden auf 0 gesetzt.\n\nWahrscheinlich ist nicht das komplette "
+                        "Inventar kopiert (account.entropiauniverse.com → Inventory → „COPY CSV“).\n\n"
+                        "Trotzdem importieren?", parent=win):
+                    return
+            make_backup("vor-konto-import")
             s_ = state["session"]
             sl_ = {i_: (s_.loot_qty[i_], v_) for i_, v_ in s_.loot_value.items()} if s_ and s_.ended is None else {}
             r_ = account_import(rows_i, sl_)
+            cfg["tool_use"], cfg["tool_warned"] = {}, {}      # neuer TT-Stand der Werkzeuge -> Verbrauch neu zaehlen
+            cfg["tool_import"] = datetime.now().strftime("%d.%m. %H:%M")
+            save_config(cfg)
             cb_l.config(values=loc_values())
             inv_snapshot(force=True)
             reload()
@@ -10783,6 +13244,11 @@ def run_gui():
         "claim_rate": ("Claim-Quote", lambda s: ((f"{s.claims / s.actions * 100:.0f}%" if s.mode == "Mining" and s.actions
                                                   else "–"), FG)),
         "catches": ("Fänge", lambda s: (str(s.catches), ACC)),
+        "harv_rate": ("Ernte-Return", lambda s: ((f"{s.harv_loot / s.harv_cost * 100:.0f}%" if s.harv_cost > 0
+                                                  else (f"{s.harv_loot:.2f}" if s.harv_loot else "–")), GOOD)),
+        "trades": ("Trades", lambda s: (str(s.trades), ACC)),
+        "auctions": ("Auktionen", lambda s: (str(s.auctions), ACC)),
+        "sales_profit": ("Verkaufsgewinn", lambda s: (f"{sales_profit_between(s.started, s.ended or time.time()):+.2f}", FG)),
         "catch_h": ("Fänge/h", lambda s: ((f"{s.catches / (s.elapsed / 3600):.0f}" if s.elapsed > 60 else "–"), FG)),
         "globals": ("Globals/HoF", lambda s: (f"{sum(1 for g in s.globals if not g[3])}/"
                                              f"{sum(1 for g in s.globals if g[3])}", ACC)),
@@ -10793,11 +13259,13 @@ def run_gui():
              "real_net": "REALISIERT", "combat": "KAMPF", "mu_return": "RET (MU)",
              "bottles": "SWEAT", "bottles_h": "SWEAT/H", "sweat_pull": "Ø/PULL", "sweat_gap": "PULL",
              "mu_profit": "BILANZ (MU)", "loot_mu": "WERT (MU)", "mu_part": "+MU", "cost_now": "KOSTEN", "tied_total": "GEB. GES.", "globals": "GLOB/HOF",
-             "drops": "DROPS", "claims": "CLAIMS", "claim_rate": "QUOTE", "catches": "FÄNGE", "catch_h": "FÄNGE/H"}
+             "drops": "DROPS", "claims": "CLAIMS", "claim_rate": "QUOTE", "catches": "FÄNGE", "catch_h": "FÄNGE/H",
+             "harv_rate": "ERNTE", "trades": "TRADES", "auctions": "AUKT", "sales_profit": "VK-GEWINN"}
     HBG = "#0e1014"
     hud = tk.Toplevel(root)
     hud.overrideredirect(True)
     hud.attributes("-topmost", True)
+    no_activate(hud)
     hud.attributes("-alpha", hcfg["alpha"])
     hud.configure(bg=HBG, highlightthickness=1, highlightbackground="#2a2e36")
     hud.geometry(f"+{hcfg['x']}+{hcfg['y']}")
@@ -10820,7 +13288,8 @@ def run_gui():
 
     MODE_STATS = {"Mining": ["return", "profit", "loot", "mu_part", "mu_profit", "drops", "claims", "claim_rate"],
                   "Fishing": ["return", "profit", "loot", "mu_part", "mu_profit", "catches", "catch_h"],
-                  "Crafting": ["return", "profit", "loot", "mu_part", "mu_profit", "actions"]}
+                  "Crafting": ["return", "profit", "loot", "mu_part", "mu_profit", "actions"],
+                  "Handel": ["real_net", "trades", "auctions", "sales_profit"]}
 
     def hud_mode():
         s_ = state.get("session")
@@ -10833,9 +13302,13 @@ def run_gui():
         if m_ == "Hunting" and s_ and s_.ended is None and s_.pulls >= 3 and s_.pulls > 2 * len(s_.kills) \
                 and hcfg.get("stats_per_mode", True):
             return ["bottles", "bottles_h", "sweat_pull", "profit", "mu_part", "mu_profit"]   # Swunten
-        if m_ == "Hunting" or not hcfg.get("stats_per_mode", True):
-            return hcfg["stats"]
-        return hcfg.setdefault("stats_mode", {}).setdefault(m_, list(MODE_STATS.get(m_, hcfg["stats"])))
+        if m_ in COMBAT_MODES or not hcfg.get("stats_per_mode", True):
+            base_ = list(hcfg["stats"])
+        else:
+            base_ = list(hcfg.setdefault("stats_mode", {}).setdefault(m_, list(MODE_STATS.get(m_, hcfg["stats"]))))
+        if s_ and s_.ended is None and s_.harv_att and "harv_rate" not in base_:
+            base_.append("harv_rate")          # Ernte-Return als Zusatzkachel
+        return base_
 
     def build_hud():
         for w in hud_body.winfo_children():
@@ -11056,6 +13529,7 @@ def run_gui():
         win = tk.Toplevel(root)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
+        no_activate(win)
         try:
             win.attributes("-alpha", 0.0)
         except tk.TclError:
@@ -11152,7 +13626,7 @@ def run_gui():
 
     def show_popup(idx):
         s = state["session"]
-        if not s or not hcfg["popup"] or idx >= len(s.kills) or s.mode != "Hunting":
+        if not s or not hcfg["popup"] or idx >= len(s.kills) or s.mode not in COMBAT_MODES:
             return
         t, v, c = s.kills[idx]
         if v < float(cfg.get("popup_min_ped", 0.01)):
@@ -11299,6 +13773,88 @@ def run_gui():
             q.put(("auction_done", (hits_, quiet)))
         threading.Thread(target=work, daemon=True).start()
 
+    def auto_cost_set(kind_, name_, ped_):
+        """Automatisch erkannte Ruestung/FAP uebernehmen und in die laufende Session einrechnen."""
+        key_ = "armor" if kind_ == "armor" else "heal"
+        if AUTO_COSTS.get(key_) == ped_ and AUTO_COSTS.get(key_ + "_name" if key_ == "armor" else "fap_name") == name_:
+            return
+        AUTO_COSTS[key_] = ped_
+        AUTO_COSTS["armor_name" if key_ == "armor" else "fap_name"] = name_ or ""
+        cfg["auto_costs"] = dict(AUTO_COSTS)
+        save_config(cfg)
+        lo_ = loadouts.get(lo_var.get())
+        act_, heal_, armor_ = loadout_costs(lo_) if lo_ else (0.0, AUTO_COSTS["heal"], AUTO_COSTS["armor"])
+        state["heal_cost"], state["armor_cost"] = heal_, armor_
+        s_ = state["session"]
+        if s_ and s_.ended is None:
+            s_.heal_cost, s_.armor_cost = heal_, armor_
+            # bisher ohne Kosten gezaehlte Treffer/Heilungen dieser Session nachtragen
+            if key_ == "armor" and s_.armor_acc == 0 and s_.armor_hits:
+                s_.armor_acc = s_.armor_hits * armor_
+            if key_ == "heal" and s_.heal_acc == 0 and s_.heals:
+                s_.heal_acc = s_.heals * heal_
+        if name_:
+            set_status((f"Rüstung erkannt: {name_} – ca. {ped_ * 100:.3f} PEC pro Treffer" if key_ == "armor"
+                        else f"FAP erkannt: {name_} – {ped_ * 100:.3f} PEC pro Heilung"))
+
+    def armor_detected(name_):
+        """Set-Effekt im Chat: Ruestung angezogen (Name) oder ausgezogen (None)."""
+        if not cfg.get("auto_armor", False):
+            return
+        if not name_:
+            q.put(("auto_cost", ("armor", "", 0.0)))
+            return
+
+        def work():
+            info_ = None
+            try:
+                rows_ = nexus.cats.get("armorsets") or nexus.category("armorsets")
+                key_ = name_.lower().replace(" ", "")
+                row_ = next((r_ for r_ in rows_ or [] if (ItemDB.name_of(r_) or "").lower().replace(" ", "")
+                             in (key_, key_.replace(",", ""))), None)
+                info_ = armor_info_from_row(row_) if row_ else None
+            except Exception:
+                info_ = None
+            if not info_:
+                info_ = ARMOR_FALLBACK.get(name_.lower())
+            q.put(("auto_cost", ("armor", name_, armor_decay_per_hit(info_) if info_ else 0.0)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def fap_names():
+        if "nx_faps" not in state:
+            try:
+                rows_ = nexus.cats.get("medicaltools") or nexus._read("cat_medicaltools", 1e9)[0] or []
+            except Exception:
+                rows_ = []
+            state["nx_faps"] = {(ItemDB.name_of(r_) or "").lower(): r_ for r_ in rows_ if ItemDB.name_of(r_)}
+        return state["nx_faps"]
+
+    def fap_check(name_):
+        """Erkannter Gegenstand ist ein FAP -> Heilkosten uebernehmen, Loadout NICHT wechseln. -> True wenn FAP"""
+        low_ = (name_ or "").lower()
+        faps_ = fap_names()
+        is_fap_ = low_ in faps_ or any(k_ in low_ for k_ in ("first aid pack", "fap-", "medical tool",
+                                                           "vivo t", "hedoc", "herb box", "restoration chip"))
+        if not is_fap_:
+            return False
+        if AUTO_COSTS.get("fap_name") == name_:
+            return True
+        row_ = faps_.get(low_)
+
+        def work():
+            r_ = row_
+            if r_ is None:
+                try:
+                    rs_ = nexus.search(HEAL_SLOT, name_)
+                    r_ = next((x for x in rs_ if (ItemDB.name_of(x) or "").lower() == low_), None)
+                except Exception:
+                    r_ = None
+            d_, _a = ItemDB.extract_costs(r_) if r_ else (None, None)
+            if d_:
+                q.put(("auto_cost", ("heal", name_, float(d_) / 100)))
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
     def equip_names():
         """Namen moeglicher Werkzeuge/Waffen: Loadout-Items + Waffen/Werkzeug/Angeln aus dem Konto-Inventar."""
         n_ = set()
@@ -11376,11 +13932,97 @@ def run_gui():
             apply_loadout()
         set_status(f"Anbauteile ins Loadout „{ln_}“ übernommen: " + ", ".join(added_))
 
+    def equip_quick_scan(shot=True):
+        """Schneller Scan nur unter der Lebensleiste, ausgeloest vom ersten Schadens-Treffer.
+        Merkt sich die Aktionen bis dahin, damit Schuesse vor dem Ergebnis der richtigen Waffe zugeordnet werden."""
+        s_ = state["session"]
+        if not (cfg.get("auto_loadout", True) and s_ and s_.ended is None and s_.active) or state.get("eq_busy"):
+            return
+        if time.time() - state.get("eq_quick_t", 0) < 4 or not foreground_is_game():
+            return
+        rect_ = game_rect()
+        if not rect_:
+            return
+        state["eq_busy"] = True
+        state["eq_quick_t"] = time.time()
+        lo0_ = s_.loadout or "(ohne)"
+        b0_ = s_.by_loadout.get(lo0_) or {}
+        # der ausloesende Schuss gehoert schon dazu; beim Swunten (shot=False) nichts verschieben
+        snap_ = (s_, lo0_, max(0, int(b0_.get("actions", 0)) - 1) if shot else None)
+        lo_names_ = {it_.get("name") for l_ in loadouts.values() for it_ in l_.get("items", []) if it_.get("name")}
+        own_ = set(state.get("own_tools") or ()) | lo_names_
+        names_ = set(equip_names() or ()) | own_
+        x0_, y0_, x1_, y1_ = rect_
+        w_, h_ = x1_ - x0_, y1_ - y0_
+        reg_ = [x0_ + w_ * 0.25, y0_ + h_ * 0.85, w_ * 0.40, h_ * 0.15]
+
+        def work():
+            name_ = None
+            try:
+                txt_ = ocr.read(reg_) or ""
+                cx_, cy_ = reg_[0] + reg_[2] / 2, reg_[1] + reg_[3] / 2
+                lines_ = [(cx_, cy_, 10, 10, p_.strip()) for p_ in txt_.split(" | ") if p_.strip()]
+                name_ = detect_equipped(lines_, rect_, names_, own_)
+            except Exception:
+                name_ = None
+            q.put(("equip_quick", (name_, snap_)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def equip_quick_done(payload):
+        name_, (s0_, lo0_, n0_) = payload
+        state["eq_busy"] = False
+        if not name_ or fap_check(name_):
+            return
+        if n0_ is None:                       # Swunt-Pull: nur Loadout wechseln
+            state["equip_last"] = None
+            equip_switch(name_)
+            return
+        state["equip_last"] = None            # erzwingen, auch wenn derselbe Name schon mal erkannt wurde
+        equip_switch(name_)
+        s_ = state["session"]
+        new_ = s_.loadout if s_ else None
+        if not s_ or s_ is not s0_ or not new_ or new_ == lo0_:
+            return
+        # Schuesse seit dem Treffer, die noch unter dem alten Loadout gebucht wurden -> zum neuen verschieben
+        b_old_ = s_.by_loadout.get(lo0_) or {}
+        n_ = int(b_old_.get("actions", 0)) - n0_
+        if n_ <= 0:
+            return
+        lo_old_ = loadouts.get(lo0_)
+        cpa_old_ = loadout_costs(lo_old_)[0] if lo_old_ else 0.0
+        moved_old_ = n_ * cpa_old_
+        b_old_["actions"] -= n_
+        b_old_["cost"] = max(0.0, b_old_.get("cost", 0.0) - moved_old_)
+        b_new_ = s_.by_loadout.setdefault(new_, {"actions": 0, "cost": 0.0, "loot": 0.0})
+        b_new_["actions"] += n_
+        b_new_["cost"] += n_ * s_.cost_per_action
+        s_.action_cost += n_ * s_.cost_per_action - moved_old_
+        # Treffer/Verfehlt/Schaden anteilig mitverschieben (fuer den Waffen-Vergleich)
+        tot_ = n_ + int(b_old_.get("actions", 0))
+        if tot_ > 0:
+            f_ = n_ / tot_
+            for k_ in ("hits", "misses", "crits", "dmg"):
+                v_ = b_old_.get(k_, 0)
+                if not v_:
+                    continue
+                mv_ = v_ * f_ if k_ == "dmg" else int(round(v_ * f_))
+                b_old_[k_] = v_ - mv_
+                b_new_[k_] = b_new_.get(k_, 0) + mv_
+        set_status(f"Waffe beim Treffer erkannt: {name_} – {n_} Schuss nachträglich zugeordnet")
+
     def equip_switch(name):
         """Ausgeruestetes Item erkannt -> passendes Loadout aktivieren oder aus Nexus-Daten anlegen."""
         if not cfg.get("auto_loadout", True) or not name or state.get("equip_last") == name:
             return
         state["equip_last"] = name
+        for hn_, hl_ in loadouts.items():
+            if hl_.get("mode") == "Harvesting" and any((it_.get("name") or "").lower() == name.lower()
+                                                        for it_ in hl_.get("items", [])):
+                set_harvest(hn_)
+                return
+        if state.get("harv_lo"):                 # anderes Tool ausgeruestet -> Ernte aus
+            state["harv_lo"] = None
+            sync_harvest()
         cur_ = loadouts.get(lo_var.get()) or {}
         if any((it_.get("name") or "").lower() == name.lower() for it_ in cur_.get("items", [])):
             return
@@ -11456,8 +14098,12 @@ def run_gui():
         return foreground_is_game()
 
     def mu_autoscan_tick():
+        s_ = state["session"]
+        active_ = bool(s_ and s_.ended is None and s_.active and
+                       (s_.in_combat or time.time() - state.get("last_own_line", 0) < 90))
+        iv_ = float(cfg.get("mu_autoscan_s", 8)) if active_ else max(20.0, float(cfg.get("mu_autoscan_s", 8)))
         if cfg.get("mu_autoscan", True) and not mu_scan["busy"] and \
-                time.time() - mu_scan["t"] >= float(cfg.get("mu_autoscan_s", 8)) and game_foreground():
+                time.time() - mu_scan["t"] >= iv_ and game_foreground():
             auction_scan(quiet=True)
 
     def auction_done(payload):
@@ -11527,7 +14173,11 @@ if __name__ == "__main__":
     except Exception:
         import traceback
         err = traceback.format_exc()
-        (APP_DIR / "fehler.log").write_text(err, encoding="utf-8")
+        try:
+            with open(APP_DIR / "fehler.log", "a", encoding="utf-8") as f_:
+                f_.write(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}] Absturz\n{err}")
+        except OSError:
+            pass
         print(err)
         if FROZEN or not sys.stdin or not sys.stdin.isatty():
             try:
